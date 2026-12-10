@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -52,8 +54,14 @@ def api_request(base_url, method, path, payload=None, token=None):
     if token:
         headers["X-Metabase-Session"] = token
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if host in ("127.0.0.1", "localhost")
+        else urllib.request.build_opener()
+    )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with opener.open(req, timeout=30) as resp:
             body = resp.read().decode("utf-8")
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as exc:
@@ -93,11 +101,14 @@ def ensure_database(base_url, token, pg_user, pg_password):
     return db_id
 
 
-def lookup_field_ids(base_url, token, db_id):
+def lookup_metadata_index(base_url, token, db_id):
     metadata = api_request(base_url, "GET", f"/api/database/{db_id}/metadata", token=token)
     index = {}
+    available_tables = set()
     for table in metadata.get("tables", []):
         table_name = table.get("name")
+        if table_name:
+            available_tables.add(table_name)
         for field in table.get("fields", []):
             index[(table_name, field.get("name"))] = field["id"]
 
@@ -110,6 +121,11 @@ def lookup_field_ids(base_url, token, db_id):
                 "Ensure all pipeline DAGs have run and sync the database schema."
             )
         field_ids[(table_name, col_name)] = field_id
+    return field_ids, available_tables
+
+
+def lookup_field_ids(base_url, token, db_id):
+    field_ids, _ = lookup_metadata_index(base_url, token, db_id)
     return field_ids
 
 
@@ -154,8 +170,8 @@ def dashboard_parameters():
     ]
 
 
-def card_definitions(db_id, field_ids):
-    return [
+def card_definitions(db_id, field_ids, available_tables=None):
+    cards = [
         # --- Row 0: 8 KPI Summary Cards ---
         {
             "name": "KPI: Total cities monitored",
@@ -441,7 +457,11 @@ def card_definitions(db_id, field_ids):
                     "query": (
                         "SELECT observed_at, city, temperature_2m\n"
                         "FROM weather_live_readings\n"
-                        "WHERE observed_at >= (SELECT MAX(observed_at) FROM weather_live_readings) - INTERVAL '24 hours'\n"
+                        "WHERE observed_at >= (\n"
+                        "    SELECT MAX(observed_at) FROM weather_live_readings WHERE NOT is_stale_or_mismatched\n"
+                        ") - INTERVAL '24 hours'\n"
+                        "  AND NOT is_stale_or_mismatched\n"
+                        "  AND temperature_2m IS NOT NULL\n"
                         "  [[AND {{city}}]]\n"
                         "ORDER BY observed_at, city;"
                     ),
@@ -503,7 +523,11 @@ def card_definitions(db_id, field_ids):
                     "query": (
                         "SELECT observed_at, city, us_aqi\n"
                         "FROM weather_live_readings\n"
-                        "WHERE observed_at >= (SELECT MAX(observed_at) FROM weather_live_readings) - INTERVAL '24 hours'\n"
+                        "WHERE observed_at >= (\n"
+                        "    SELECT MAX(observed_at) FROM weather_live_readings WHERE NOT is_stale_or_mismatched\n"
+                        ") - INTERVAL '24 hours'\n"
+                        "  AND NOT is_stale_or_mismatched\n"
+                        "  AND us_aqi IS NOT NULL\n"
                         "  [[AND {{city}}]]\n"
                         "ORDER BY observed_at, city;"
                     ),
@@ -653,19 +677,28 @@ def card_definitions(db_id, field_ids):
             ],
         },
         {
-            "name": "12. City-wise weekly pollution intensity (pivot)",
-            "display": "pivot",
+            "name": "12. City-wise weekly pollution intensity (weekly matrix)",
+            "display": "table",
             "dataset_query": {
                 "type": "native",
                 "database": db_id,
                 "native": {
                     "query": (
-                        "SELECT city, TO_CHAR(date, 'IYYY-\"W\"IW') AS iso_week,\n"
-                        "       ROUND(AVG(aqi_max)::numeric, 1) AS avg_max_us_aqi\n"
-                        "FROM weather_features_final\n"
+                        "WITH weekly_anchor AS (\n"
+                        "    SELECT DATE_TRUNC('week', MAX(date))::date AS current_week\n"
+                        "    FROM weather_features_final\n"
+                        ")\n"
+                        "SELECT f.city,\n"
+                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '21 days' THEN f.aqi_max END)::numeric, 1) AS week_3_ago_aqi,\n"
+                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '14 days' THEN f.aqi_max END)::numeric, 1) AS week_2_ago_aqi,\n"
+                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '7 days' THEN f.aqi_max END)::numeric, 1) AS last_week_aqi,\n"
+                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week THEN f.aqi_max END)::numeric, 1) AS current_week_aqi,\n"
+                        "       ROUND(AVG(f.aqi_max)::numeric, 1) AS overall_avg_max_us_aqi\n"
+                        "FROM weather_features_final AS f\n"
+                        "CROSS JOIN weekly_anchor AS a\n"
                         "WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]] [[AND {{aqi_category}}]]\n"
-                        "GROUP BY city, iso_week\n"
-                        "ORDER BY city, iso_week;"
+                        "GROUP BY f.city\n"
+                        "ORDER BY overall_avg_max_us_aqi DESC NULLS LAST, f.city;"
                     ),
                     "template-tags": {
                         "city": _city_tag("piv-city", "weather_features_final", field_ids),
@@ -674,13 +707,7 @@ def card_definitions(db_id, field_ids):
                     },
                 },
             },
-            "visualization_settings": {
-                "pivot_table.column_split": {
-                    "rows": ["city"],
-                    "columns": ["iso_week"],
-                    "values": ["avg_max_us_aqi"],
-                }
-            },
+            "visualization_settings": {},
             "pos": {"row": 36, "col": 8, "size_x": 10, "size_y": 6},
             "parameter_mappings": [
                 {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
@@ -698,7 +725,8 @@ def card_definitions(db_id, field_ids):
                 "native": {
                     "query": (
                         "SELECT report_date, dataset_name, city, completeness_pct,\n"
-                        "       missing_values_count, duplicate_records_count,\n"
+                        "       missing_values_count, missing_dates_count, missing_observations_count,\n"
+                        "       duplicate_records_count, ingestion_duplicates_detected,\n"
                         "       out_of_range_count, quality_status, notes\n"
                         "FROM data_quality_reports\n"
                         "WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]]\n"
@@ -747,7 +775,8 @@ def card_definitions(db_id, field_ids):
                         "SELECT DISTINCT ON (city) city,\n"
                         "       weather_observed_at AT TIME ZONE 'Asia/Kolkata' AS weather_ist,\n"
                         "       air_quality_observed_at AT TIME ZONE 'Asia/Kolkata' AS aq_ist,\n"
-                        "       timestamp_diff_minutes, sync_status, is_stale_or_mismatched\n"
+                        "       timestamp_diff_minutes, sync_status, is_stale_or_mismatched,\n"
+                        "       invalid_values_count\n"
                         "FROM weather_live_readings\n"
                         "WHERE 1=1 [[AND {{city}}]]\n"
                         "ORDER BY city, observed_at DESC;"
@@ -801,6 +830,7 @@ def card_definitions(db_id, field_ids):
         },
         {
             "name": "Analytics: 7-day temperature forecast (°C)",
+            "optional_table": "weather_7d_forecast",
             "display": "line",
             "dataset_query": {
                 "type": "native",
@@ -823,6 +853,7 @@ def card_definitions(db_id, field_ids):
         },
         {
             "name": "Analytics: Next-day PM2.5 ML forecast vs baseline",
+            "optional_table": "city_pm25_forecasts",
             "display": "table",
             "dataset_query": {
                 "type": "native",
@@ -843,6 +874,7 @@ def card_definitions(db_id, field_ids):
         },
         {
             "name": "Analytics: Environmental anomalies (MAD z-score)",
+            "optional_table": "city_environmental_anomalies",
             "display": "table",
             "dataset_query": {
                 "type": "native",
@@ -861,6 +893,13 @@ def card_definitions(db_id, field_ids):
             "pos": {"row": 60, "col": 9, "size_x": 9, "size_y": 6},
             "parameter_mappings": [],
         },
+    ]
+    if available_tables is None:
+        return cards
+    return [
+        card
+        for card in cards
+        if not card.get("optional_table") or card["optional_table"] in available_tables
     ]
 
 
@@ -903,8 +942,23 @@ def main():
         payload={"username": email, "password": password},
     )
     token = session["id"]
+    try:
+        api_request(base_url, "PUT", "/api/setting/report-timezone", payload={"value": "Asia/Kolkata"}, token=token)
+    except Exception as exc:
+        print(f"Note: could not set report-timezone via API ({exc}); set Asia/Kolkata in Admin -> Settings.")
+
     db_id = ensure_database(base_url, token, pg_user, pg_password)
-    field_ids = lookup_field_ids(base_url, token, db_id)
+    field_ids = None
+    available_tables = set()
+    for attempt in range(5):
+        try:
+            field_ids, available_tables = lookup_metadata_index(base_url, token, db_id)
+            break
+        except RuntimeError:
+            if attempt == 4:
+                raise
+            time.sleep(2)
+            api_request(base_url, "POST", f"/api/database/{db_id}/sync_schema", token=token)
 
     all_cards = api_request(base_url, "GET", "/api/card", token=token)
     existing_cards = {card["name"]: card for card in all_cards if not card.get("archived")}
@@ -933,8 +987,17 @@ def main():
         dash_id = dashboard["id"]
         dash_action = "Created"
 
+    specs = card_definitions(db_id, field_ids, available_tables=available_tables)
+    skipped_optional = [
+        c["name"]
+        for c in card_definitions(db_id, field_ids, available_tables=None)
+        if c.get("optional_table") and c["optional_table"] not in available_tables
+    ]
+    if skipped_optional:
+        print(f"Skipped optional analytics cards (tables not yet populated): {', '.join(skipped_optional)}")
+
     dashcards = []
-    for idx, spec in enumerate(card_definitions(db_id, field_ids), start=1):
+    for idx, spec in enumerate(specs, start=1):
         saved_card = upsert_card(base_url, token, existing_cards, spec)
         pos = spec["pos"]
         mappings = [
@@ -960,7 +1023,7 @@ def main():
         payload={"name": DASHBOARD_NAME, "parameters": params, "dashcards": dashcards, "auto_apply_filters": True},
         token=token,
     )
-    print(f"{dash_action} Metabase dashboard '{DASHBOARD_NAME}' at {base_url}/dashboard/{dash_id}")
+    print(f"{dash_action} Metabase dashboard '{DASHBOARD_NAME}' ({len(dashcards)} cards) at {base_url}/dashboard/{dash_id}#refresh=300")
 
 
 if __name__ == "__main__":
