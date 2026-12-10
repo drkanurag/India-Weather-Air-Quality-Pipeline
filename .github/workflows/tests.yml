@@ -5,9 +5,10 @@ on:
     branches: [main, "feat/**"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
-  unittest:
+  unit-tests:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -24,7 +25,72 @@ jobs:
       - name: Install Apache Airflow 2.9.2 with official constraints
         run: |
           python -m pip install --upgrade pip
-          pip install "apache-airflow[postgres]==2.9.2" pandas numpy --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.9.2/constraints-3.11.txt"
+          pip install "apache-airflow[postgres]==2.9.2" pandas numpy psycopg2-binary requests --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.9.2/constraints-3.11.txt"
 
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+      - name: Run unit and regression tests
+        run: python -m unittest discover -s tests -p "test_pipeline.py" -v
+
+  postgres-integration-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: ci_airflow
+          POSTGRES_PASSWORD: ci_airflow_password
+          POSTGRES_DB: weather_pipeline_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ci_airflow -d weather_pipeline_db"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    defaults:
+      run:
+        working-directory: weather-pipeline-simple
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PostgreSQL test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy psycopg2-binary requests
+
+      - name: Run PostgreSQL 15 integration and migration tests
+        env:
+          METABASE_ANALYTICS_USER: metabase_ro
+          METABASE_ANALYTICS_PASSWORD: ci_ro_password
+          TEST_POSTGRES_DSN: postgresql://ci_airflow:ci_airflow_password@127.0.0.1:5432/weather_pipeline_db
+          TEST_RO_POSTGRES_DSN: postgresql://metabase_ro:ci_ro_password@127.0.0.1:5432/weather_pipeline_db
+        run: python -m unittest discover -s tests -p "test_integration_postgres.py" -v
+
+  live-api-integration-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: weather-pipeline-simple
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Open-Meteo integration test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy psycopg2-binary requests
+
+      - name: Run live Open-Meteo API integration tests
+        env:
+          RUN_LIVE_API_TESTS: "1"
+        run: python -m unittest discover -s tests -p "test_integration_api.py" -v

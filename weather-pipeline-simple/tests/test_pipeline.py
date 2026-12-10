@@ -44,6 +44,8 @@ from pipeline_utils import (  # noqa: E402
     ensure_city_score_history_schema,
     fetch_open_meteo_json,
     fetch_open_meteo_with_metrics,
+    finalize_api_metric,
+    get_historical_lookback_days,
     load_cities,
     parse_open_meteo_response,
     replace_table,
@@ -61,6 +63,7 @@ from setup_metabase import (  # noqa: E402
     build_field_filter_tag,
     card_definitions,
     dashboard_parameters,
+    ensure_database,
 )
 
 
@@ -238,7 +241,7 @@ class PipelineUtilsTests(unittest.TestCase):
         self.assertEqual(summary["quality_status"], "CRITICAL_FAIL")
         self.assertEqual(len(report_df), 8)
 
-        # Full 60-day calendar expectation detects missing dates even if only 1 day is present.
+        # Full standardised 90-day calendar expectation detects missing dates even if only 1 day is present.
         cal_report, cal_summary = validate_hourly_dataset(
             raw_df,
             "weather_raw_hourly",
@@ -246,8 +249,11 @@ class PipelineUtilsTests(unittest.TestCase):
             now_ist=now_ist,
             today_ist=today_ist,
         )
-        self.assertEqual(cal_summary["missing_dates_count"], 59 * 8)
-        self.assertEqual(int(cal_report["expected_complete_day_rows"].sum()), 60 * 24 * 8)
+        self.assertEqual(cal_summary["missing_dates_count"], (get_historical_lookback_days() - 1) * 8)
+        self.assertEqual(
+            int(cal_report["expected_complete_day_rows"].sum()),
+            get_historical_lookback_days() * 24 * 8,
+        )
         self.assertLess(cal_summary["completeness_pct"], 5.0)
         self.assertEqual(cal_summary["quality_status"], "CRITICAL_FAIL")
 
@@ -552,9 +558,35 @@ class PipelineUtilsTests(unittest.TestCase):
         executed_sql = "\n".join(str(call.args[0]) for call in mock_cursor.execute.call_args_list)
         self.assertIn("WHEN risk_score <= 2 THEN 'Low'", executed_sql)
         self.assertIn("LEGACY_MIGRATED", executed_sql)
-        self.assertIn("COALESCE(score_confidence, 'Unknown')", executed_sql)
+        self.assertIn("Migrated historical score", executed_sql)
         self.assertNotIn("COALESCE(data_completeness_pct, 100.0)", executed_sql)
         mock_conn.commit.assert_called_once()
+
+    def test_configurable_historical_lookback_and_stage_telemetry_regression(self):
+        with patch.dict(os.environ, {"PIPELINE_HISTORICAL_DAYS": "60"}):
+            self.assertEqual(get_historical_lookback_days(), 60)
+        with patch.dict(os.environ, {"PIPELINE_HISTORICAL_DAYS": "120"}):
+            with self.assertRaisesRegex(ValueError, "PIPELINE_HISTORICAL_DAYS"):
+                get_historical_lookback_days()
+
+        base_metric = {"http_success": True, "parse_success": True, "validation_success": True}
+        failed_db = finalize_api_metric(base_metric, db_ingestion_success=False, error_reason="DB write failed")
+        self.assertFalse(failed_db["success"])
+        self.assertFalse(failed_db["db_ingestion_success"])
+
+    def test_scoring_dag_failed_duplicate_check_returns_none_not_zero(self):
+        import weather_scoring_dag as wsd
+
+        bad_hook = MagicMock()
+        bad_hook.get_pandas_df.side_effect = RuntimeError("PostgreSQL connection refused")
+        self.assertIsNone(wsd._count_direct_db_duplicates(bad_hook))
+
+        kpis = compute_kpis_from_frames(
+            pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame(),
+            db_duplicate_count=None,
+        ).set_index("kpi_name")
+        self.assertEqual(kpis.loc["duplicate_database_records", "kpi_status"], "NO_DATA")
+        self.assertTrue(pd.isna(kpis.loc["duplicate_database_records", "actual_value"]))
 
     def test_database_transactions_and_csv_export(self):
         mock_cursor = MagicMock()
@@ -592,25 +624,36 @@ class PipelineUtilsTests(unittest.TestCase):
                 ],
                 "dag_id": ["weather_live_dag", "weather_live_dag", "weather_live_dag", "weather_ingestion_dag"],
                 "dataset_name": ["weather_live", "weather_live", "weather_live", "weather_hourly"],
-                "success": [True, True, True, False],
+                "http_success": [True, True, True, True],
+                "parse_success": [True, True, True, True],
+                "validation_success": [True, True, True, True],
+                "db_ingestion_success": [True, True, True, False],
+                "success": [True, True, True, True],
             }
         )
         dq_df = pd.DataFrame(
             {
                 "completeness_pct": [96.0, 98.0],
                 "duplicate_records_count": [0, 0],
-                "ingestion_duplicates_detected": [0, 0],
+                # Source API duplicates cleaned before DB load must NOT be counted as DB duplicates.
+                "ingestion_duplicates_detected": [5, 3],
             }
         )
+        lookback = get_historical_lookback_days()
         feat_rows = [
-            {"date": date(2026, 10, 12) + timedelta(days=i), "city": c["name"]}
+            {
+                "date": date(2026, 12, 10) - timedelta(days=i),
+                "city": c["name"],
+                "data_completeness_pct": 100.0,
+            }
             for c in CITIES
-            for i in range(60)
+            for i in range(1, lookback + 1)
         ]
         features_df = pd.DataFrame(feat_rows)
         scores_df = pd.DataFrame(
             [{"city": c["name"], "risk_score": 3, "score_status": "OK"} for c in CITIES]
         )
+        ref_now = datetime(2026, 12, 10, 10, 45, tzinfo=IST)
         live_df = pd.DataFrame(
             {
                 "observed_at": [datetime(2026, 12, 10, 10, 30, tzinfo=IST)],
@@ -626,21 +669,37 @@ class PipelineUtilsTests(unittest.TestCase):
             live_df,
             run_date=date(2026, 12, 10),
             db_duplicate_count=0,
+            now_ist=ref_now,
         ).set_index("kpi_name")
+        # Row 4 had http_success=True, db_ingestion_success=False -> treated as failure (3/4 = 75%).
         self.assertEqual(kpis.loc["api_ingestion_success_rate_pct", "actual_value"], 75.0)
         self.assertEqual(kpis.loc["api_ingestion_success_rate_pct", "kpi_status"], "BELOW_TARGET")
         self.assertEqual(kpis.loc["hourly_data_completeness_pct", "kpi_status"], "MET")
         self.assertEqual(kpis.loc["cities_monitored_pct", "actual_value"], 100.0)
         self.assertEqual(kpis.loc["live_polling_interval_minutes", "actual_value"], 15.0)
         self.assertEqual(kpis.loc["live_timestamp_sync_health_pct", "actual_value"], 100.0)
+        # DB duplicates = 0 even though 8 source API payload duplicates were stripped before DB load.
         self.assertEqual(kpis.loc["duplicate_database_records", "actual_value"], 0.0)
-        self.assertEqual(kpis.loc["historical_data_coverage_days", "actual_value"], 60.0)
+        self.assertEqual(kpis.loc["historical_data_coverage_days", "actual_value"], float(lookback))
         self.assertEqual(kpis.loc["historical_data_coverage_days", "kpi_status"], "MET")
 
-        # Per-city partial historical coverage reports the minimum city coverage, not a fake global 60d pass.
-        partial_features = features_df[(features_df["city"] != "Pune") | (features_df["date"] >= date(2026, 12, 6))]
+        # Dynamic freshness check: 5-hour-old live row must be treated stale even if stored flag is False.
+        stale_kpis = compute_kpis_from_frames(
+            api_df, dq_df, features_df, scores_df, live_df,
+            run_date=date(2026, 12, 10), db_duplicate_count=0,
+            now_ist=datetime(2026, 12, 10, 16, 0, tzinfo=IST),
+        ).set_index("kpi_name")
+        self.assertEqual(stale_kpis.loc["live_timestamp_sync_health_pct", "actual_value"], 0.0)
+
+        # Incomplete rows (<75%) inside lookback window must not count toward complete historical coverage.
+        incomplete_features = features_df.copy()
+        incomplete_features.loc[
+            (incomplete_features["city"] == "Pune") & (incomplete_features["date"] < date(2026, 12, 5)),
+            "data_completeness_pct",
+        ] = 40.0
         partial_kpis = compute_kpis_from_frames(
-            pd.DataFrame(), pd.DataFrame(), partial_features, pd.DataFrame(), pd.DataFrame(), run_date=date(2026, 12, 10)
+            pd.DataFrame(), pd.DataFrame(), incomplete_features, pd.DataFrame(), pd.DataFrame(),
+            run_date=date(2026, 12, 10), now_ist=ref_now,
         ).set_index("kpi_name")
         self.assertEqual(partial_kpis.loc["historical_data_coverage_days", "actual_value"], 5.0)
         self.assertEqual(partial_kpis.loc["historical_data_coverage_days", "kpi_status"], "BELOW_TARGET")
@@ -689,6 +748,20 @@ class PipelineUtilsTests(unittest.TestCase):
             for mapping in card["parameter_mappings"]:
                 self.assertIn(mapping["parameter_id"], param_ids)
                 self.assertEqual(mapping["target"][0], "dimension")
+
+        # Existing Metabase DB connections created under a superuser must be updated to metabase_ro.
+        with patch("setup_metabase.api_request") as mock_api:
+            mock_api.side_effect = [
+                {"data": [{"id": 7, "name": "Weather Pipeline DB", "details": {"dbname": "weather_pipeline_db", "user": "airflow"}}]},
+                {},
+                {},
+            ]
+            db_id = ensure_database("http://127.0.0.1:3000", "tok", "metabase_ro", "secret_ro")
+            self.assertEqual(db_id, 7)
+            put_call = mock_api.call_args_list[1]
+            self.assertEqual(put_call.args[1], "PUT")
+            self.assertEqual(put_call.args[2], "/api/database/7")
+            self.assertEqual(put_call.kwargs["payload"]["details"]["user"], "metabase_ro")
 
     def test_build_feature_create_sql_contains_all_columns_and_pk(self):
         ddl = build_feature_create_sql("weather_features_final", primary_key=("date", "city"))
@@ -767,7 +840,8 @@ class PipelineUtilsTests(unittest.TestCase):
     def test_end_to_end_pipeline_integration_flow(self):
         now_ist = datetime(2026, 12, 10, 12, 0, tzinfo=IST)
         today_ist = now_ist.date()
-        start = datetime(2026, 10, 10, 0, 0, tzinfo=IST)
+        lookback = get_historical_lookback_days()
+        start = datetime.combine(today_ist - timedelta(days=lookback), datetime.min.time(), tzinfo=IST)
         hours = int((now_ist - start).total_seconds() // 3600) + 2
         times = [(start + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(hours)]
 
