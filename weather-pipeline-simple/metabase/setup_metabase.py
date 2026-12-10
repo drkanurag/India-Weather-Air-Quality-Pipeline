@@ -441,7 +441,7 @@ def card_definitions(db_id, field_ids):
                     "query": (
                         "SELECT observed_at, city, temperature_2m\n"
                         "FROM weather_live_readings\n"
-                        "WHERE observed_at >= NOW() - INTERVAL '24 hours'\n"
+                        "WHERE observed_at >= (SELECT MAX(observed_at) FROM weather_live_readings) - INTERVAL '24 hours'\n"
                         "  [[AND {{city}}]]\n"
                         "ORDER BY observed_at, city;"
                     ),
@@ -503,7 +503,7 @@ def card_definitions(db_id, field_ids):
                     "query": (
                         "SELECT observed_at, city, us_aqi\n"
                         "FROM weather_live_readings\n"
-                        "WHERE observed_at >= NOW() - INTERVAL '24 hours'\n"
+                        "WHERE observed_at >= (SELECT MAX(observed_at) FROM weather_live_readings) - INTERVAL '24 hours'\n"
                         "  [[AND {{city}}]]\n"
                         "ORDER BY observed_at, city;"
                     ),
@@ -762,6 +762,104 @@ def card_definitions(db_id, field_ids):
             "parameter_mappings": [
                 {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]}
             ],
+        },
+        # --- Geographical Map & Optional Forecast / Anomaly Section ---
+        {
+            "name": "Geo: India City Risk & AQI Map",
+            "display": "map",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT city, latitude, longitude, risk_score, risk_category,\n"
+                        "       ROUND(aqi_max::numeric, 0) AS us_aqi_max,\n"
+                        "       ROUND(pm25_mean::numeric, 1) AS pm25_ug_m3,\n"
+                        "       ROUND(temp_mean::numeric, 1) AS temp_mean_c\n"
+                        "FROM weather_dashboard_latest\n"
+                        "WHERE latitude IS NOT NULL AND longitude IS NOT NULL\n"
+                        "  [[AND {{city}}]] [[AND {{risk_category}}]] [[AND {{aqi_category}}]];"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("map-city", "weather_dashboard_latest", field_ids),
+                        "risk_category": _risk_cat_tag("map-rcat", "weather_dashboard_latest", field_ids),
+                        "aqi_category": _aqi_cat_tag("map-acat", "weather_dashboard_latest", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {
+                "map.type": "pin",
+                "map.latitude_column": "latitude",
+                "map.longitude_column": "longitude",
+            },
+            "pos": {"row": 53, "col": 0, "size_x": 9, "size_y": 7},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "risk-cat-param", "target": ["dimension", ["template-tag", "risk_category"]]},
+                {"parameter_id": "aqi-cat-param", "target": ["dimension", ["template-tag", "aqi_category"]]},
+            ],
+        },
+        {
+            "name": "Analytics: 7-day temperature forecast (°C)",
+            "display": "line",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT forecast_date, city, temperature_2m_max\n"
+                        "FROM weather_7d_forecast\n"
+                        "ORDER BY forecast_date, city;"
+                    )
+                },
+            },
+            "visualization_settings": {
+                "graph.dimensions": ["forecast_date", "city"],
+                "graph.metrics": ["temperature_2m_max"],
+                "graph.y_axis.title_text": "Forecast Max Temp (°C)",
+            },
+            "pos": {"row": 53, "col": 9, "size_x": 9, "size_y": 7},
+            "parameter_mappings": [],
+        },
+        {
+            "name": "Analytics: Next-day PM2.5 ML forecast vs baseline",
+            "display": "table",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT forecast_date, city, predicted_pm25, persistence_baseline_pm25,\n"
+                        "       model_name, model_mae, baseline_mae, baseline_7d_mae, beats_baseline\n"
+                        "FROM city_pm25_forecasts\n"
+                        "WHERE forecast_date = (SELECT MAX(forecast_date) FROM city_pm25_forecasts)\n"
+                        "ORDER BY predicted_pm25 DESC;"
+                    )
+                },
+            },
+            "visualization_settings": {},
+            "pos": {"row": 60, "col": 0, "size_x": 9, "size_y": 6},
+            "parameter_mappings": [],
+        },
+        {
+            "name": "Analytics: Environmental anomalies (MAD z-score)",
+            "display": "table",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT date, city, metric_name, observed_value, baseline_mean,\n"
+                        "       z_score, anomaly_direction\n"
+                        "FROM city_environmental_anomalies\n"
+                        "ORDER BY date DESC, ABS(z_score) DESC\n"
+                        "LIMIT 50;"
+                    )
+                },
+            },
+            "visualization_settings": {},
+            "pos": {"row": 60, "col": 9, "size_x": 9, "size_y": 6},
+            "parameter_mappings": [],
         },
     ]
 

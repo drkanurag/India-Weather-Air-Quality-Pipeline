@@ -13,6 +13,7 @@ from pipeline_utils import (
     build_feature_create_sql,
     compute_kpis_from_frames,
     dataframe_records,
+    ensure_city_score_history_schema,
     ist_today,
     replace_table,
     run_sql_statements,
@@ -34,6 +35,8 @@ DEFAULT_ARGS = {
 }
 
 DASHBOARD_EXTRA_COLUMNS = (
+    ("latitude", "DOUBLE PRECISION"),
+    ("longitude", "DOUBLE PRECISION"),
     ("risk_score", "INTEGER"),
     ("risk_category", "TEXT"),
     ("score_status", "TEXT"),
@@ -44,6 +47,8 @@ DASHBOARD_EXTRA_COLUMNS = (
 CITY_SCORE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS city_risk_scores (
     city TEXT PRIMARY KEY,
+    latitude DOUBLE PRECISION,
+    longitude DOUBLE PRECISION,
     risk_score INTEGER CHECK (risk_score IS NULL OR risk_score BETWEEN 0 AND 9),
     risk_category TEXT NOT NULL,
     score_status TEXT NOT NULL,
@@ -67,6 +72,8 @@ ALTER TABLE city_risk_scores DROP CONSTRAINT IF EXISTS city_risk_scores_risk_sco
 ALTER TABLE city_risk_scores ALTER COLUMN risk_score DROP NOT NULL;
 ALTER TABLE city_risk_scores ADD CONSTRAINT city_risk_scores_risk_score_check
     CHECK (risk_score IS NULL OR risk_score BETWEEN 0 AND 9);
+ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
+ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
 ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS risk_category TEXT;
 ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS score_status TEXT;
 ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS score_confidence TEXT;
@@ -88,6 +95,8 @@ def score_latest_rows():
     scores = score_city_snapshot(latest)
     cols = [
         "city",
+        "latitude",
+        "longitude",
         "risk_score",
         "risk_category",
         "score_status",
@@ -127,6 +136,8 @@ def build_latest_snapshot():
     select_cols = ", ".join(
         [
             *(f"f.{col}" for col in FEATURE_COLUMNS),
+            "s.latitude",
+            "s.longitude",
             "s.risk_score",
             "s.risk_category",
             "s.score_status",
@@ -193,6 +204,8 @@ def build_top_risk_cities():
 
 def append_score_history():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+    ensure_city_score_history_schema(postgres)
+
     features = postgres.get_pandas_df(
         "SELECT * FROM weather_features_final ORDER BY city, date"
     )
@@ -214,27 +227,7 @@ def append_score_history():
     ]
     upsert_table(
         postgres,
-        """
-        CREATE TABLE IF NOT EXISTS city_score_history (
-            observation_date DATE NOT NULL,
-            run_date DATE NOT NULL,
-            city TEXT NOT NULL,
-            risk_score INTEGER CHECK (risk_score IS NULL OR risk_score BETWEEN 0 AND 9),
-            risk_category TEXT NOT NULL,
-            score_status TEXT NOT NULL,
-            score_confidence TEXT NOT NULL,
-            data_completeness_pct DOUBLE PRECISION NOT NULL,
-            aqi_points INTEGER NOT NULL,
-            pm25_trend_points INTEGER NOT NULL,
-            heat_points INTEGER NOT NULL,
-            rain_points INTEGER NOT NULL,
-            humidity_points INTEGER NOT NULL,
-            contributing_factors TEXT NOT NULL,
-            PRIMARY KEY (observation_date, city)
-        );
-        CREATE INDEX IF NOT EXISTS idx_city_score_history_city_date
-            ON city_score_history (city, observation_date DESC);
-        """,
+        "SELECT 1;",
         f"""
         INSERT INTO city_score_history ({', '.join(cols)})
         VALUES %s
@@ -257,6 +250,27 @@ def append_score_history():
     LOGGER.info("Upserted historical risk scores rows=%s", len(history_df))
 
 
+def _count_direct_db_duplicates(postgres):
+    checks = [
+        ("weather_raw_hourly", "observed_at, city"),
+        ("air_quality_raw_hourly", "observed_at, city"),
+        ("weather_features_final", "date, city"),
+        ("city_score_history", "observation_date, city"),
+        ("weather_live_readings", "observed_at, city"),
+    ]
+    total_dups = 0
+    for table, key_cols in checks:
+        try:
+            df = postgres.get_pandas_df(
+                f"SELECT COALESCE(SUM(cnt - 1), 0) AS dups FROM (SELECT COUNT(*) AS cnt FROM {table} GROUP BY {key_cols} HAVING COUNT(*) > 1) AS sub"
+            )
+            if not df.empty:
+                total_dups += int(df["dups"].iloc[0])
+        except Exception:
+            continue
+    return total_dups
+
+
 def compute_pipeline_kpis():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     today = ist_today()
@@ -274,10 +288,17 @@ def compute_pipeline_kpis():
         dq_df = _safe_query("SELECT completeness_pct, duplicate_records_count FROM data_quality_reports ORDER BY report_date DESC LIMIT 16")
     features_df = _safe_query("SELECT date, city FROM weather_features_final")
     scores_df = _safe_query("SELECT city, risk_score, score_status FROM city_risk_scores")
-    live_df = _safe_query("SELECT observed_at FROM weather_live_readings WHERE observed_at >= NOW() - INTERVAL '24 hours'")
+    live_df = _safe_query("SELECT observed_at, city, is_stale_or_mismatched FROM weather_live_readings WHERE observed_at >= NOW() - INTERVAL '24 hours'")
+    db_dups = _count_direct_db_duplicates(postgres)
 
     kpi_df = compute_kpis_from_frames(
-        api_df, dq_df, features_df, scores_df, live_df, run_date=today
+        api_df,
+        dq_df,
+        features_df,
+        scores_df,
+        live_df,
+        run_date=today,
+        db_duplicate_count=db_dups,
     )
     cols = [
         "run_date",

@@ -113,9 +113,11 @@ def run_pm25_forecast_and_anomalies():
                 model_rmse DOUBLE PRECISION NOT NULL,
                 baseline_mae DOUBLE PRECISION NOT NULL,
                 baseline_rmse DOUBLE PRECISION NOT NULL,
+                baseline_7d_mae DOUBLE PRECISION,
                 beats_baseline BOOLEAN NOT NULL,
                 PRIMARY KEY (forecast_date, city)
             );
+            ALTER TABLE city_pm25_forecasts ADD COLUMN IF NOT EXISTS baseline_7d_mae DOUBLE PRECISION;
             """,
             f"""
             INSERT INTO city_pm25_forecasts ({', '.join(f_cols)})
@@ -124,10 +126,12 @@ def run_pm25_forecast_and_anomalies():
                 based_on_date = EXCLUDED.based_on_date,
                 predicted_pm25 = EXCLUDED.predicted_pm25,
                 persistence_baseline_pm25 = EXCLUDED.persistence_baseline_pm25,
+                model_name = EXCLUDED.model_name,
                 model_mae = EXCLUDED.model_mae,
                 model_rmse = EXCLUDED.model_rmse,
                 baseline_mae = EXCLUDED.baseline_mae,
                 baseline_rmse = EXCLUDED.baseline_rmse,
+                baseline_7d_mae = EXCLUDED.baseline_7d_mae,
                 beats_baseline = EXCLUDED.beats_baseline
             """,
             dataframe_records(forecasts[f_cols]),
@@ -174,6 +178,24 @@ def export_analytics_csv():
     )
     if not forecast_df.empty:
         save_dataframe(forecast_df, f"analytics/weather_7d_forecast_{today}.csv")
+
+    try:
+        pm25_df = postgres.get_pandas_df(
+            "SELECT * FROM city_pm25_forecasts ORDER BY forecast_date DESC, city"
+        )
+        if not pm25_df.empty:
+            save_dataframe(pm25_df, f"analytics/pm25_forecasts_{today}.csv")
+    except Exception as exc:
+        LOGGER.warning("Skipping pm25_forecasts CSV export: %s", exc)
+
+    try:
+        anom_df = postgres.get_pandas_df(
+            "SELECT * FROM city_environmental_anomalies ORDER BY date DESC, city, metric_name"
+        )
+        if not anom_df.empty:
+            save_dataframe(anom_df, f"analytics/environmental_anomalies_{today}.csv")
+    except Exception as exc:
+        LOGGER.warning("Skipping environmental_anomalies CSV export: %s", exc)
 
 
 with DAG(

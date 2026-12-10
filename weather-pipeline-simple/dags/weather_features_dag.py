@@ -6,7 +6,9 @@ from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
 from pipeline_utils import (
+    AIR_QUALITY_HOURLY_VARS,
     FEATURE_COLUMNS,
+    WEATHER_HOURLY_VARS,
     add_feature_flags,
     aggregate_daily_air_quality,
     aggregate_daily_weather,
@@ -32,16 +34,13 @@ DEFAULT_ARGS = {
 
 def compute_daily_weather():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+    select_cols = ", ".join(["observed_at", "city", *WEATHER_HOURLY_VARS])
     hourly = postgres.get_pandas_df(
-        """
-        SELECT observed_at, city, temperature_2m, relative_humidity_2m,
-               apparent_temperature, precipitation, wind_speed_10m
-        FROM weather_raw_hourly
-        ORDER BY city, observed_at
-        """
+        f"SELECT {select_cols} FROM weather_raw_hourly ORDER BY city, observed_at"
     )
     daily = aggregate_daily_weather(hourly)
 
+    cols = list(daily.columns)
     replace_table(
         postgres,
         """
@@ -57,33 +56,28 @@ def compute_daily_weather():
             humidity_mean DOUBLE PRECISION,
             rain_sum_mm DOUBLE PRECISION,
             wind_max_kmh DOUBLE PRECISION,
+            pressure_mean_hpa DOUBLE PRECISION,
+            cloud_cover_mean_pct DOUBLE PRECISION,
+            wind_gusts_max_kmh DOUBLE PRECISION,
             weather_obs_count INTEGER,
             PRIMARY KEY (date, city)
         );
         """,
-        """
-        INSERT INTO staging.weather_daily_staging
-            (date, city, temp_mean, temp_max, temp_min,
-             apparent_temp_max, humidity_mean, rain_sum_mm,
-             wind_max_kmh, weather_obs_count)
-        VALUES %s
-        """,
-        dataframe_records(daily),
+        f"INSERT INTO staging.weather_daily_staging ({', '.join(cols)}) VALUES %s",
+        dataframe_records(daily[cols]),
     )
     LOGGER.info("Computed daily weather aggregates rows=%s", len(daily))
 
 
 def compute_daily_air_quality():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+    select_cols = ", ".join(["observed_at", "city", *AIR_QUALITY_HOURLY_VARS])
     hourly = postgres.get_pandas_df(
-        """
-        SELECT observed_at, city, pm10, pm2_5, nitrogen_dioxide, ozone, us_aqi
-        FROM air_quality_raw_hourly
-        ORDER BY city, observed_at
-        """
+        f"SELECT {select_cols} FROM air_quality_raw_hourly ORDER BY city, observed_at"
     )
     daily = aggregate_daily_air_quality(hourly)
 
+    cols = list(daily.columns)
     replace_table(
         postgres,
         """
@@ -97,17 +91,16 @@ def compute_daily_air_quality():
             no2_mean DOUBLE PRECISION,
             ozone_max DOUBLE PRECISION,
             aqi_max DOUBLE PRECISION,
+            co_mean DOUBLE PRECISION,
+            so2_mean DOUBLE PRECISION,
+            dust_max DOUBLE PRECISION,
+            uv_index_max DOUBLE PRECISION,
             aq_obs_count INTEGER,
             PRIMARY KEY (date, city)
         );
         """,
-        """
-        INSERT INTO staging.air_quality_daily_staging
-            (date, city, pm25_mean, pm10_mean, no2_mean,
-             ozone_max, aqi_max, aq_obs_count)
-        VALUES %s
-        """,
-        dataframe_records(daily),
+        f"INSERT INTO staging.air_quality_daily_staging ({', '.join(cols)}) VALUES %s",
+        dataframe_records(daily[cols]),
     )
     LOGGER.info("Computed daily air-quality aggregates rows=%s", len(daily))
 
@@ -120,8 +113,10 @@ def join_and_add_flags():
                COALESCE(w.city, a.city) AS city,
                w.temp_mean, w.temp_max, w.temp_min,
                w.apparent_temp_max, w.humidity_mean, w.rain_sum_mm, w.wind_max_kmh,
+               w.pressure_mean_hpa, w.cloud_cover_mean_pct, w.wind_gusts_max_kmh,
                w.weather_obs_count,
                a.pm25_mean, a.pm10_mean, a.no2_mean, a.ozone_max, a.aqi_max,
+               a.co_mean, a.so2_mean, a.dust_max, a.uv_index_max,
                a.aq_obs_count
         FROM staging.weather_daily_staging AS w
         FULL OUTER JOIN staging.air_quality_daily_staging AS a USING (date, city)
