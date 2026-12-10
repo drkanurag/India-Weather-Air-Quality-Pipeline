@@ -1,7 +1,11 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
+import logging
 import os
+from pathlib import Path
 import tempfile
+import time
 
 import numpy as np
 import pandas as pd
@@ -12,6 +16,8 @@ from urllib3.util.retry import Retry
 
 from file_store import save_file
 
+
+LOGGER = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -45,7 +51,7 @@ AIR_QUALITY_CURRENT_VARS = (
     "us_aqi",
 )
 
-CITIES = (
+DEFAULT_CITIES = (
     {"name": "Delhi", "latitude": 28.6139, "longitude": 77.2090},
     {"name": "Mumbai", "latitude": 19.0760, "longitude": 72.8777},
     {"name": "Bengaluru", "latitude": 12.9716, "longitude": 77.5946},
@@ -56,10 +62,57 @@ CITIES = (
     {"name": "Ahmedabad", "latitude": 23.0225, "longitude": 72.5714},
 )
 
+VALID_RANGES = {
+    "temperature_2m": (-20.0, 60.0),
+    "apparent_temperature": (-25.0, 70.0),
+    "relative_humidity_2m": (0.0, 100.0),
+    "precipitation": (0.0, 500.0),
+    "wind_speed_10m": (0.0, 250.0),
+    "pm2_5": (0.0, 2000.0),
+    "pm10": (0.0, 3000.0),
+    "nitrogen_dioxide": (0.0, 1000.0),
+    "ozone": (0.0, 1000.0),
+    "us_aqi": (0.0, 1000.0),
+}
+
+
+def load_cities(config_path=None):
+    """Load city coordinates from PIPELINE_CITIES_JSON, config file, or DEFAULT_CITIES."""
+    raw_json = os.environ.get("PIPELINE_CITIES_JSON", "").strip()
+    if raw_json:
+        records = json.loads(raw_json)
+    else:
+        candidate = config_path or os.environ.get("PIPELINE_CITIES_FILE")
+        if not candidate:
+            default_file = Path(__file__).resolve().parents[1] / "config" / "cities.json"
+            if default_file.exists():
+                candidate = str(default_file)
+        if candidate and Path(candidate).exists():
+            records = json.loads(Path(candidate).read_text(encoding="utf-8"))
+        else:
+            return DEFAULT_CITIES
+
+    if not isinstance(records, list) or not records:
+        raise ValueError("City configuration must be a non-empty JSON list")
+
+    validated = []
+    for entry in records:
+        if not isinstance(entry, dict) or not {"name", "latitude", "longitude"}.issubset(entry):
+            raise ValueError(f"Invalid city config entry: {entry}")
+        lat = float(entry["latitude"])
+        lon = float(entry["longitude"])
+        if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
+            raise ValueError(f"Invalid coordinates for city {entry['name']}: ({lat}, {lon})")
+        validated.append({"name": str(entry["name"]), "latitude": lat, "longitude": lon})
+    return tuple(validated)
+
+
+CITIES = load_cities()
+
 
 @dataclass(frozen=True)
 class ScoringConfig:
-    """Point weights and thresholds for the 0-9 daily city weather & AQI risk score."""
+    """Point weights and thresholds for the 0-9 daily city environmental risk score."""
 
     aqi_moderate_min: float = 50.0
     aqi_sensitive_min: float = 100.0
@@ -81,7 +134,22 @@ class ScoringConfig:
     max_score: int = 9
 
 
+@dataclass(frozen=True)
+class DQConfig:
+    """Thresholds for hourly completeness, scoring eligibility, and live timestamp sync."""
+
+    expected_hours_per_day: int = 24
+    min_completeness_for_score: float = 75.0
+    high_confidence_completeness: float = 95.0
+    critical_min_completeness_pct: float = 50.0
+    min_cities_critical: int = 1
+    live_sync_tolerance_minutes: float = 60.0
+    live_stale_minutes: float = 90.0
+    pm25_rolling_min_periods: int = 5
+
+
 DEFAULT_SCORING_CONFIG = ScoringConfig()
+DEFAULT_DQ_CONFIG = DQConfig()
 
 FEATURE_SCHEMA = (
     ("date", "DATE NOT NULL"),
@@ -105,9 +173,24 @@ FEATURE_SCHEMA = (
     ("heat_level", "INTEGER"),
     ("rain_flag", "INTEGER"),
     ("humid_flag", "INTEGER"),
+    ("weather_obs_count", "INTEGER"),
+    ("aq_obs_count", "INTEGER"),
+    ("data_completeness_pct", "DOUBLE PRECISION"),
+    ("temp_dod_change", "DOUBLE PRECISION"),
+    ("temp_wow_change", "DOUBLE PRECISION"),
+    ("pm25_dod_change", "DOUBLE PRECISION"),
+    ("pm25_wow_change", "DOUBLE PRECISION"),
 )
 
 FEATURE_COLUMNS = tuple(name for name, _ in FEATURE_SCHEMA)
+
+SCORE_COMPONENT_COLUMNS = (
+    "aqi_points",
+    "pm25_trend_points",
+    "heat_points",
+    "rain_points",
+    "humidity_points",
+)
 
 
 def build_feature_create_sql(table_name, primary_key=("date", "city"), extra_columns=()):
@@ -126,14 +209,6 @@ def build_feature_alter_statements(table_name, extra_columns=()):
         for name, col_type in all_columns
     ]
 
-SCORE_COMPONENT_COLUMNS = (
-    "aqi_points",
-    "pm25_trend_points",
-    "heat_points",
-    "rain_points",
-    "humidity_points",
-)
-
 
 def ist_now():
     """Return the current timezone-aware datetime in Asia/Kolkata (UTC+05:30)."""
@@ -147,14 +222,42 @@ def ist_today():
 
 def save_dataframe(dataframe, object_name):
     """Write a DataFrame to a temporary CSV and copy it into the data store."""
+    if dataframe is None or dataframe.empty:
+        raise ValueError(f"Refusing to export empty CSV for {object_name}")
     file_descriptor, local_path = tempfile.mkstemp(suffix=".csv")
     os.close(file_descriptor)
     try:
         dataframe.to_csv(local_path, index=False)
-        return save_file(local_path, object_name)
+        target = save_file(local_path, object_name)
+        LOGGER.info("Exported %s rows -> %s", len(dataframe), target)
+        return target
     finally:
         if os.path.exists(local_path):
             os.remove(local_path)
+
+
+def send_pipeline_alert(subject, html_content):
+    """Send an optional email notification when PIPELINE_ALERTS_ENABLED=true and recipients exist."""
+    enabled = os.environ.get("PIPELINE_ALERTS_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+    recipients_raw = os.environ.get("PIPELINE_ALERT_EMAILS", "").strip()
+    smtp_host = os.environ.get("AIRFLOW__SMTP__SMTP_HOST", "").strip()
+    if not enabled or not recipients_raw or not smtp_host:
+        LOGGER.info("Alert skipped (disabled or unconfigured): %s", subject)
+        return False
+
+    recipients = [addr.strip() for addr in recipients_raw.split(",") if addr.strip()]
+    if not recipients:
+        return False
+
+    try:
+        from airflow.utils.email import send_email
+
+        send_email(to=recipients, subject=subject, html_content=html_content)
+        LOGGER.info("Sent pipeline alert '%s' to %s", subject, recipients)
+        return True
+    except Exception as exc:
+        LOGGER.warning("Failed to send optional alert '%s': %s", subject, exc)
+        return False
 
 
 def _http_session():
@@ -175,37 +278,174 @@ def _http_session():
     return session
 
 
-def fetch_open_meteo_json(endpoint, params, timeout=30):
-    """Fetch multi-city JSON from Open-Meteo and validate status, error flag, and length."""
+def fetch_open_meteo_with_metrics(
+    endpoint,
+    params,
+    timeout=30,
+    dataset_name="weather",
+    mode="hourly",
+    dag_id="manual",
+    task_id="manual",
+    cities=None,
+):
+    """Fetch multi-city JSON from Open-Meteo, returning (payload, api_metric_dict)."""
+    city_list = tuple(cities) if cities is not None else load_cities()
     query = dict(params)
-    query["latitude"] = ",".join(str(city["latitude"]) for city in CITIES)
-    query["longitude"] = ",".join(str(city["longitude"]) for city in CITIES)
+    query["latitude"] = ",".join(str(city["latitude"]) for city in city_list)
+    query["longitude"] = ",".join(str(city["longitude"]) for city in city_list)
 
-    with _http_session() as session:
-        response = session.get(endpoint, params=query, timeout=timeout)
-    if response.status_code >= 400:
-        try:
-            error_payload = response.json()
-        except ValueError:
-            error_payload = None
-        if isinstance(error_payload, dict) and error_payload.get("reason"):
-            raise ValueError(
-                f"Open-Meteo API error ({response.status_code}): {error_payload['reason']}"
-            )
-        response.raise_for_status()
+    started = time.monotonic()
+    recorded_at = ist_now()
+    http_status = None
+    error_reason = None
+    payload = None
 
-    payload = response.json()
-    if isinstance(payload, dict):
-        if payload.get("error"):
-            reason = payload.get("reason", "Unknown Open-Meteo API error")
-            raise ValueError(f"Open-Meteo API error: {reason}")
-        raise ValueError(f"Expected a list of {len(CITIES)} city responses, got dict")
+    try:
+        with _http_session() as session:
+            response = session.get(endpoint, params=query, timeout=timeout)
+        http_status = int(response.status_code)
 
-    if not isinstance(payload, list) or len(payload) != len(CITIES):
-        actual = len(payload) if isinstance(payload, list) else type(payload).__name__
-        raise ValueError(f"Expected {len(CITIES)} city responses from Open-Meteo, got {actual}")
+        if response.status_code >= 400:
+            try:
+                error_payload = response.json()
+            except ValueError:
+                error_payload = None
+            if isinstance(error_payload, dict) and error_payload.get("reason"):
+                error_reason = f"Open-Meteo API error ({response.status_code}): {error_payload['reason']}"
+                raise ValueError(error_reason)
+            response.raise_for_status()
 
+        payload = response.json()
+        if isinstance(payload, dict):
+            if payload.get("error"):
+                reason = payload.get("reason", "Unknown Open-Meteo API error")
+                error_reason = f"Open-Meteo API error: {reason}"
+                raise ValueError(error_reason)
+            error_reason = f"Expected a list of {len(city_list)} city responses, got dict"
+            raise ValueError(error_reason)
+
+        if not isinstance(payload, list) or len(payload) != len(city_list):
+            actual = len(payload) if isinstance(payload, list) else type(payload).__name__
+            error_reason = f"Expected {len(city_list)} city responses from Open-Meteo, got {actual}"
+            raise ValueError(error_reason)
+
+        duration_ms = round((time.monotonic() - started) * 1000.0, 2)
+        metric = {
+            "recorded_at": recorded_at,
+            "dag_id": dag_id,
+            "task_id": task_id,
+            "dataset_name": dataset_name,
+            "mode": mode,
+            "endpoint": endpoint,
+            "http_status": http_status,
+            "success": True,
+            "duration_ms": duration_ms,
+            "records_fetched": len(payload),
+            "error_reason": None,
+        }
+        LOGGER.info(
+            "API fetch success dataset=%s mode=%s status=%s duration_ms=%s cities=%s",
+            dataset_name,
+            mode,
+            http_status,
+            duration_ms,
+            len(payload),
+        )
+        return payload, metric
+    except Exception as exc:
+        duration_ms = round((time.monotonic() - started) * 1000.0, 2)
+        metric = {
+            "recorded_at": recorded_at,
+            "dag_id": dag_id,
+            "task_id": task_id,
+            "dataset_name": dataset_name,
+            "mode": mode,
+            "endpoint": endpoint,
+            "http_status": http_status,
+            "success": False,
+            "duration_ms": duration_ms,
+            "records_fetched": 0,
+            "error_reason": error_reason or str(exc),
+        }
+        LOGGER.error(
+            "API fetch failed dataset=%s mode=%s status=%s duration_ms=%s reason=%s",
+            dataset_name,
+            mode,
+            http_status,
+            duration_ms,
+            metric["error_reason"],
+        )
+        exc.api_metric = metric
+        raise
+
+
+def fetch_open_meteo_json(endpoint, params, timeout=30, cities=None):
+    """Fetch multi-city JSON from Open-Meteo and validate status, error flag, and length."""
+    payload, _ = fetch_open_meteo_with_metrics(
+        endpoint,
+        params,
+        timeout=timeout,
+        cities=cities,
+    )
     return payload
+
+
+def record_api_metrics(postgres_hook, metrics):
+    """Persist one or more API telemetry records into pipeline_api_metrics."""
+    if not metrics:
+        return
+    frame = pd.DataFrame(metrics)
+    frame["recorded_at"] = pd.to_datetime(frame["recorded_at"], utc=True)
+    frame["http_status"] = pd.to_numeric(frame["http_status"], errors="coerce").astype("Int64")
+    frame["success"] = frame["success"].astype(bool)
+    frame["duration_ms"] = pd.to_numeric(frame["duration_ms"], errors="coerce")
+    frame["records_fetched"] = pd.to_numeric(frame["records_fetched"], errors="coerce").fillna(0).astype(int)
+
+    cols = [
+        "recorded_at",
+        "dag_id",
+        "task_id",
+        "dataset_name",
+        "mode",
+        "endpoint",
+        "http_status",
+        "success",
+        "duration_ms",
+        "records_fetched",
+        "error_reason",
+    ]
+    upsert_table(
+        postgres_hook,
+        """
+        CREATE TABLE IF NOT EXISTS pipeline_api_metrics (
+            recorded_at TIMESTAMPTZ NOT NULL,
+            dag_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            dataset_name TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            http_status INTEGER,
+            success BOOLEAN NOT NULL,
+            duration_ms DOUBLE PRECISION,
+            records_fetched INTEGER NOT NULL,
+            error_reason TEXT,
+            PRIMARY KEY (recorded_at, dag_id, task_id, dataset_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_pipeline_api_metrics_time
+            ON pipeline_api_metrics (recorded_at DESC, dataset_name);
+        """,
+        f"""
+        INSERT INTO pipeline_api_metrics ({', '.join(cols)})
+        VALUES %s
+        ON CONFLICT (recorded_at, dag_id, task_id, dataset_name) DO UPDATE SET
+            http_status = EXCLUDED.http_status,
+            success = EXCLUDED.success,
+            duration_ms = EXCLUDED.duration_ms,
+            records_fetched = EXCLUDED.records_fetched,
+            error_reason = EXCLUDED.error_reason
+        """,
+        dataframe_records(frame[cols]),
+    )
 
 
 def _parse_ist_timestamps(values):
@@ -216,18 +456,19 @@ def _parse_ist_timestamps(values):
     return parsed.tz_convert(IST)
 
 
-def parse_open_meteo_response(payload, value_columns, mode="hourly", now_ist=None):
+def parse_open_meteo_response(payload, value_columns, mode="hourly", now_ist=None, cities=None):
     """Validate and flatten a multi-city Open-Meteo JSON response into a DataFrame."""
-    if not isinstance(payload, list) or len(payload) != len(CITIES):
+    city_list = tuple(cities) if cities is not None else load_cities()
+    if not isinstance(payload, list) or len(payload) != len(city_list):
         actual = len(payload) if isinstance(payload, list) else type(payload).__name__
-        raise ValueError(f"Expected {len(CITIES)} city responses, got {actual}")
+        raise ValueError(f"Expected {len(city_list)} city responses, got {actual}")
 
     cutoff = now_ist if now_ist is not None else ist_now()
     if cutoff.tzinfo is None:
         cutoff = cutoff.replace(tzinfo=IST)
 
     frames = []
-    for city_meta, item in zip(CITIES, payload):
+    for city_meta, item in zip(city_list, payload):
         if not isinstance(item, dict):
             raise ValueError(f"Invalid response item for {city_meta['name']}: expected dict")
         if item.get("error"):
@@ -269,6 +510,284 @@ def parse_open_meteo_response(payload, value_columns, mode="hourly", now_ist=Non
 
     combined = pd.concat(frames, ignore_index=True)
     return combined.sort_values(["city", "observed_at"]).reset_index(drop=True)
+
+
+def deduplicate_hourly_frame(dataframe):
+    """Remove duplicate (observed_at, city) records, returning (clean_df, duplicate_count)."""
+    if dataframe.empty:
+        return dataframe.copy(), 0
+    dup_mask = dataframe.duplicated(subset=["observed_at", "city"], keep="last")
+    dup_count = int(dup_mask.sum())
+    if dup_count:
+        LOGGER.warning("Detected and removed %s duplicate hourly records", dup_count)
+    clean_df = dataframe[~dup_mask].sort_values(["city", "observed_at"]).reset_index(drop=True)
+    return clean_df, dup_count
+
+
+def synchronize_live_readings(
+    weather_df,
+    aq_df,
+    tolerance_minutes=DEFAULT_DQ_CONFIG.live_sync_tolerance_minutes,
+    stale_minutes=DEFAULT_DQ_CONFIG.live_stale_minutes,
+    now_ist=None,
+):
+    """Match live weather and air-quality readings per city while preserving both timestamps."""
+    if weather_df.empty:
+        raise ValueError("Live weather readings are empty")
+
+    ref_now = now_ist if now_ist is not None else ist_now()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=IST)
+
+    w_df = weather_df.rename(columns={"observed_at": "weather_observed_at"}).copy()
+    w_df["weather_observed_at"] = pd.to_datetime(w_df["weather_observed_at"], utc=True).dt.tz_convert(IST)
+
+    if aq_df is None or aq_df.empty:
+        merged = w_df.copy()
+        merged["air_quality_observed_at"] = pd.NaT
+        for col in AIR_QUALITY_CURRENT_VARS:
+            merged[col] = np.nan
+    else:
+        a_df = aq_df.rename(columns={"observed_at": "air_quality_observed_at"}).copy()
+        a_df["air_quality_observed_at"] = pd.to_datetime(
+            a_df["air_quality_observed_at"], utc=True
+        ).dt.tz_convert(IST)
+        merged = pd.merge(w_df, a_df, on="city", how="left")
+
+    merged["observed_at"] = merged["weather_observed_at"]
+    diff_min = (
+        (merged["weather_observed_at"] - merged["air_quality_observed_at"])
+        .abs()
+        .dt.total_seconds()
+        / 60.0
+    )
+    merged["timestamp_diff_minutes"] = diff_min.round(2)
+
+    age_weather = (pd.Timestamp(ref_now) - merged["weather_observed_at"]).dt.total_seconds() / 60.0
+    age_aq = (pd.Timestamp(ref_now) - merged["air_quality_observed_at"]).dt.total_seconds() / 60.0
+
+    is_missing_aq = merged["air_quality_observed_at"].isna()
+    is_mismatched = (~is_missing_aq) & (merged["timestamp_diff_minutes"] > tolerance_minutes)
+    is_stale = (age_weather > stale_minutes) | ((~is_missing_aq) & (age_aq > stale_minutes))
+
+    merged["is_stale_or_mismatched"] = (is_missing_aq | is_mismatched | is_stale).astype(bool)
+    merged["sync_status"] = np.where(
+        is_missing_aq,
+        "MISSING_AQ",
+        np.where(
+            is_mismatched,
+            "MISMATCHED",
+            np.where(
+                is_stale,
+                "STALE",
+                np.where(merged["timestamp_diff_minutes"] > 0, "AQ_TOLERANCE_LAG", "SYNCED"),
+            ),
+        ),
+    )
+
+    ordered_cols = [
+        "observed_at",
+        "weather_observed_at",
+        "air_quality_observed_at",
+        "timestamp_diff_minutes",
+        "is_stale_or_mismatched",
+        "sync_status",
+        "city",
+        *WEATHER_CURRENT_VARS,
+        *AIR_QUALITY_CURRENT_VARS,
+    ]
+    return merged[ordered_cols].sort_values(["city", "observed_at"]).reset_index(drop=True)
+
+
+def validate_hourly_dataset(
+    dataframe,
+    dataset_name,
+    value_columns,
+    cities=None,
+    now_ist=None,
+    today_ist=None,
+    config=DEFAULT_DQ_CONFIG,
+):
+    """Run completeness, null, duplicate, range, timestamp, and coverage checks."""
+    city_list = tuple(cities) if cities is not None else load_cities()
+    expected_city_names = [c["name"] for c in city_list]
+
+    ref_now = now_ist if now_ist is not None else ist_now()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=IST)
+    ref_today = today_ist if today_ist is not None else ref_now.date()
+    report_date = ref_today
+
+    if dataframe is None or dataframe.empty:
+        rows = [
+            {
+                "report_date": report_date,
+                "dataset_name": dataset_name,
+                "city": city_name,
+                "total_rows": 0,
+                "complete_day_rows": 0,
+                "expected_complete_day_rows": 0,
+                "completeness_pct": 0.0,
+                "missing_values_count": 0,
+                "duplicate_records_count": 0,
+                "out_of_range_count": 0,
+                "invalid_timestamp_count": 0,
+                "future_timestamp_count": 0,
+                "quality_status": "CRITICAL_FAIL",
+                "notes": "Dataset is empty",
+            }
+            for city_name in expected_city_names
+        ]
+        report_df = pd.DataFrame(rows)
+        summary = {
+            "dataset_name": dataset_name,
+            "total_rows": 0,
+            "cities_covered": 0,
+            "expected_cities": len(expected_city_names),
+            "completeness_pct": 0.0,
+            "missing_values_count": 0,
+            "duplicate_records_count": 0,
+            "out_of_range_count": 0,
+            "invalid_timestamp_count": 0,
+            "future_timestamp_count": 0,
+            "quality_status": "CRITICAL_FAIL",
+        }
+        return report_df, summary
+
+    df = dataframe.copy()
+    parsed_ts = pd.to_datetime(df["observed_at"], utc=True, errors="coerce")
+    invalid_ts_mask = parsed_ts.isna()
+    parsed_ist = parsed_ts.dt.tz_convert(IST)
+    future_ts_mask = (~invalid_ts_mask) & (parsed_ist > pd.Timestamp(ref_now))
+    df["_obs_ist"] = parsed_ist
+    df["_date"] = parsed_ist.dt.date
+    df["_invalid_ts"] = invalid_ts_mask
+    df["_future_ts"] = future_ts_mask
+
+    complete_dates = sorted({d for d in df.loc[~invalid_ts_mask, "_date"].dropna() if d < ref_today})
+    expected_per_city = len(complete_dates) * config.expected_hours_per_day
+
+    rows = []
+    for city_name in expected_city_names:
+        city_df = df[df["city"] == city_name]
+        total_rows = int(len(city_df))
+        if total_rows == 0:
+            rows.append(
+                {
+                    "report_date": report_date,
+                    "dataset_name": dataset_name,
+                    "city": city_name,
+                    "total_rows": 0,
+                    "complete_day_rows": 0,
+                    "expected_complete_day_rows": expected_per_city,
+                    "completeness_pct": 0.0,
+                    "missing_values_count": 0,
+                    "duplicate_records_count": 0,
+                    "out_of_range_count": 0,
+                    "invalid_timestamp_count": 0,
+                    "future_timestamp_count": 0,
+                    "quality_status": "CRITICAL_FAIL",
+                    "notes": "No rows present for city",
+                }
+            )
+            continue
+
+        complete_mask = (~city_df["_invalid_ts"]) & (city_df["_date"] < ref_today)
+        complete_city = city_df[complete_mask]
+        complete_rows = int(complete_city["_obs_ist"].nunique())
+        completeness_pct = (
+            round(min(100.0, complete_rows / expected_per_city * 100.0), 2)
+            if expected_per_city > 0
+            else 0.0
+        )
+
+        dup_count = int(city_df.duplicated(subset=["observed_at", "city"]).sum())
+        invalid_ts_count = int(city_df["_invalid_ts"].sum())
+        future_ts_count = int(city_df["_future_ts"].sum())
+
+        missing_count = 0
+        out_of_range_count = 0
+        out_of_range_cols = []
+        for col in value_columns:
+            series = pd.to_numeric(city_df[col], errors="coerce")
+            missing_count += int(series.isna().sum())
+            if col in VALID_RANGES:
+                low, high = VALID_RANGES[col]
+                bad = series.notna() & ((series < low) | (series > high))
+                bad_n = int(bad.sum())
+                if bad_n > 0:
+                    out_of_range_count += bad_n
+                    out_of_range_cols.append(f"{col}:{bad_n}")
+
+        notes = []
+        if completeness_pct < config.critical_min_completeness_pct:
+            notes.append(f"low_completeness={completeness_pct}%")
+        elif completeness_pct < config.high_confidence_completeness:
+            notes.append(f"partial_completeness={completeness_pct}%")
+        if dup_count > 0:
+            notes.append(f"duplicates={dup_count}")
+        if out_of_range_cols:
+            notes.append(f"out_of_range=({','.join(out_of_range_cols)})")
+        if invalid_ts_count > 0:
+            notes.append(f"invalid_ts={invalid_ts_count}")
+        if future_ts_count > 0:
+            notes.append(f"future_ts={future_ts_count}")
+
+        if (
+            completeness_pct < config.critical_min_completeness_pct
+            or invalid_ts_count > 0
+            or future_ts_count > 0
+        ):
+            status = "CRITICAL_FAIL"
+        elif completeness_pct < config.high_confidence_completeness or missing_count > 0 or out_of_range_count > 0 or dup_count > 0:
+            status = "WARN"
+        else:
+            status = "PASS"
+
+        rows.append(
+            {
+                "report_date": report_date,
+                "dataset_name": dataset_name,
+                "city": city_name,
+                "total_rows": total_rows,
+                "complete_day_rows": complete_rows,
+                "expected_complete_day_rows": expected_per_city,
+                "completeness_pct": completeness_pct,
+                "missing_values_count": missing_count,
+                "duplicate_records_count": dup_count,
+                "out_of_range_count": out_of_range_count,
+                "invalid_timestamp_count": invalid_ts_count,
+                "future_timestamp_count": future_ts_count,
+                "quality_status": status,
+                "notes": "; ".join(notes) if notes else "OK",
+            }
+        )
+
+    report_df = pd.DataFrame(rows)
+    cities_covered = int((report_df["total_rows"] > 0).sum())
+    overall_comp = round(float(report_df["completeness_pct"].mean()), 2) if not report_df.empty else 0.0
+    statuses = set(report_df["quality_status"])
+    if "CRITICAL_FAIL" in statuses or cities_covered < config.min_cities_critical:
+        overall_status = "CRITICAL_FAIL"
+    elif "WARN" in statuses or cities_covered < len(expected_city_names):
+        overall_status = "WARN"
+    else:
+        overall_status = "PASS"
+
+    summary = {
+        "dataset_name": dataset_name,
+        "total_rows": int(report_df["total_rows"].sum()),
+        "cities_covered": cities_covered,
+        "expected_cities": len(expected_city_names),
+        "completeness_pct": overall_comp,
+        "missing_values_count": int(report_df["missing_values_count"].sum()),
+        "duplicate_records_count": int(report_df["duplicate_records_count"].sum()),
+        "out_of_range_count": int(report_df["out_of_range_count"].sum()),
+        "invalid_timestamp_count": int(report_df["invalid_timestamp_count"].sum()),
+        "future_timestamp_count": int(report_df["future_timestamp_count"].sum()),
+        "quality_status": overall_status,
+    }
+    return report_df, summary
 
 
 def dataframe_records(dataframe):
@@ -357,6 +876,20 @@ def classify_aqi_category(aqi_max):
     return "Hazardous"
 
 
+def classify_risk_category(risk_score, score_status="OK"):
+    """Map 0-9 environmental risk score to descriptive risk category."""
+    if score_status != "OK" or pd.isna(risk_score):
+        return "Insufficient Data"
+    score = int(risk_score)
+    if score <= 2:
+        return "Low"
+    if score <= 4:
+        return "Moderate"
+    if score <= 6:
+        return "High"
+    return "Severe"
+
+
 def _filter_complete_days(hourly_df, today_ist=None):
     """Filter hourly rows to complete Asia/Kolkata calendar days strictly before today_ist."""
     cutoff_date = today_ist if today_ist is not None else ist_today()
@@ -381,6 +914,7 @@ def aggregate_daily_weather(weather_hourly_df, today_ist=None):
         humidity_mean=("relative_humidity_2m", "mean"),
         rain_sum_mm=("precipitation", lambda s: s.sum(min_count=1)),
         wind_max_kmh=("wind_speed_10m", "max"),
+        weather_obs_count=("temperature_2m", "count"),
     )
 
 
@@ -397,51 +931,109 @@ def aggregate_daily_air_quality(air_quality_hourly_df, today_ist=None):
         no2_mean=("nitrogen_dioxide", "mean"),
         ozone_max=("ozone", "max"),
         aqi_max=("us_aqi", "max"),
+        aq_obs_count=("us_aqi", "count"),
     )
 
 
-def add_feature_flags(merged_df, config=DEFAULT_SCORING_CONFIG):
-    """Compute AQI category, 7-day PM2.5 averages, and weather/AQI risk flags."""
+def add_feature_flags(merged_df, config=DEFAULT_SCORING_CONFIG, dq_config=DEFAULT_DQ_CONFIG):
+    """Compute calendar-aware rolling features, completeness, DoD/WoW changes, and flags."""
     if merged_df.empty:
         raise ValueError("No matching daily weather and air-quality rows after join")
 
     frames = []
-    for _, group in merged_df.groupby("city", sort=True):
+    for city_name, group in merged_df.groupby("city", sort=True):
         group = group.sort_values("date").copy()
-        group["aqi_category"] = group["aqi_max"].apply(classify_aqi_category)
-        group["pm25_7d_avg"] = group["pm25_mean"].rolling(7, min_periods=7).mean()
-        group["pm25_prev_7d_avg"] = group["pm25_7d_avg"].shift(7)
-        group["pm25_rising_flag"] = (
-            group["pm25_7d_avg"].notna()
-            & group["pm25_prev_7d_avg"].notna()
-            & (group["pm25_7d_avg"] > config.pm25_rising_ratio * group["pm25_prev_7d_avg"])
-        ).astype(int)
+        observed_dates = set(group["date"])
+        min_date = group["date"].min()
+        max_date = group["date"].max()
+        calendar_dates = [d.date() for d in pd.date_range(min_date, max_date, freq="D")]
 
-        apparent = pd.to_numeric(group["apparent_temp_max"], errors="coerce")
-        group["heat_level"] = np.where(
-            apparent.notna() & (apparent >= config.heat_level_2_threshold),
-            2,
-            np.where(apparent.notna() & (apparent >= config.heat_level_1_threshold), 1, 0),
-        ).astype(int)
+        # Reindex to continuous calendar days so rolling windows and shifts never jump across missing dates.
+        cal_df = pd.DataFrame({"date": calendar_dates}).merge(group, on="date", how="left")
+        cal_df["city"] = city_name
 
-        rain = pd.to_numeric(group["rain_sum_mm"], errors="coerce")
-        group["rain_flag"] = (rain.notna() & (rain >= config.rain_threshold_mm)).astype(int)
+        if "weather_obs_count" not in cal_df.columns:
+            cal_df["weather_obs_count"] = np.where(cal_df["temp_mean"].notna(), dq_config.expected_hours_per_day, 0)
+        if "aq_obs_count" not in cal_df.columns:
+            cal_df["aq_obs_count"] = np.where(cal_df["aqi_max"].notna(), dq_config.expected_hours_per_day, 0)
 
-        humidity = pd.to_numeric(group["humidity_mean"], errors="coerce")
-        group["humid_flag"] = (humidity.notna() & (humidity >= config.humidity_threshold_pct)).astype(int)
+        cal_df["weather_obs_count"] = pd.to_numeric(cal_df["weather_obs_count"], errors="coerce").fillna(0).astype(int)
+        cal_df["aq_obs_count"] = pd.to_numeric(cal_df["aq_obs_count"], errors="coerce").fillna(0).astype(int)
+        min_obs = np.minimum(cal_df["weather_obs_count"], cal_df["aq_obs_count"])
+        cal_df["data_completeness_pct"] = np.clip(
+            min_obs / float(dq_config.expected_hours_per_day) * 100.0, 0.0, 100.0
+        ).round(2)
 
-        frames.append(group)
+        cal_df["aqi_category"] = cal_df["aqi_max"].apply(classify_aqi_category)
+        cal_df["pm25_7d_avg"] = cal_df["pm25_mean"].rolling(
+            7, min_periods=dq_config.pm25_rolling_min_periods
+        ).mean()
+        cal_df["pm25_prev_7d_avg"] = cal_df["pm25_7d_avg"].shift(7)
+
+        cal_df["temp_dod_change"] = cal_df["temp_mean"] - cal_df["temp_mean"].shift(1)
+        cal_df["temp_wow_change"] = cal_df["temp_mean"] - cal_df["temp_mean"].shift(7)
+        cal_df["pm25_dod_change"] = cal_df["pm25_mean"] - cal_df["pm25_mean"].shift(1)
+        cal_df["pm25_wow_change"] = cal_df["pm25_mean"] - cal_df["pm25_mean"].shift(7)
+
+        has_pm25_windows = cal_df["pm25_7d_avg"].notna() & cal_df["pm25_prev_7d_avg"].notna()
+        cal_df["pm25_rising_flag"] = pd.Series(
+            np.where(
+                has_pm25_windows,
+                (cal_df["pm25_7d_avg"] > config.pm25_rising_ratio * cal_df["pm25_prev_7d_avg"]).astype(int),
+                pd.NA,
+            ),
+            index=cal_df.index,
+            dtype="Int64",
+        )
+
+        apparent = pd.to_numeric(cal_df["apparent_temp_max"], errors="coerce")
+        cal_df["heat_level"] = pd.Series(
+            np.where(
+                apparent.isna(),
+                pd.NA,
+                np.where(
+                    apparent >= config.heat_level_2_threshold,
+                    2,
+                    np.where(apparent >= config.heat_level_1_threshold, 1, 0),
+                ),
+            ),
+            index=cal_df.index,
+            dtype="Int64",
+        )
+
+        rain = pd.to_numeric(cal_df["rain_sum_mm"], errors="coerce")
+        cal_df["rain_flag"] = pd.Series(
+            np.where(rain.isna(), pd.NA, (rain >= config.rain_threshold_mm).astype(int)),
+            index=cal_df.index,
+            dtype="Int64",
+        )
+
+        humidity = pd.to_numeric(cal_df["humidity_mean"], errors="coerce")
+        cal_df["humid_flag"] = pd.Series(
+            np.where(humidity.isna(), pd.NA, (humidity >= config.humidity_threshold_pct).astype(int)),
+            index=cal_df.index,
+            dtype="Int64",
+        )
+
+        cal_df = cal_df[cal_df["date"].isin(observed_dates)].copy()
+        frames.append(cal_df)
 
     result = pd.concat(frames, ignore_index=True).sort_values(["city", "date"]).reset_index(drop=True)
     return result[list(FEATURE_COLUMNS)]
 
 
-def build_daily_features(weather_hourly_df, air_quality_hourly_df, today_ist=None, config=DEFAULT_SCORING_CONFIG):
+def build_daily_features(
+    weather_hourly_df,
+    air_quality_hourly_df,
+    today_ist=None,
+    config=DEFAULT_SCORING_CONFIG,
+    dq_config=DEFAULT_DQ_CONFIG,
+):
     """Aggregate complete-day hourly weather & air-quality rows into daily city features."""
     daily_weather = aggregate_daily_weather(weather_hourly_df, today_ist=today_ist)
     daily_aq = aggregate_daily_air_quality(air_quality_hourly_df, today_ist=today_ist)
-    merged = pd.merge(daily_weather, daily_aq, on=["date", "city"], how="inner")
-    return add_feature_flags(merged, config=config)
+    merged = pd.merge(daily_weather, daily_aq, on=["date", "city"], how="outer")
+    return add_feature_flags(merged, config=config, dq_config=dq_config)
 
 
 def _aqi_to_points(aqi_val, config):
@@ -459,44 +1051,274 @@ def _aqi_to_points(aqi_val, config):
     return config.aqi_very_unhealthy_points
 
 
-def score_city_snapshot(latest_df, config=DEFAULT_SCORING_CONFIG):
-    """Score the latest feature row per city on a 0-9 point risk scale."""
+def _describe_contributing_factors(row, status):
+    if status != "OK":
+        return "Insufficient data for reliable score"
+    factors = []
+    if int(row["aqi_points"]) > 0:
+        factors.append(f"AQI +{int(row['aqi_points'])}")
+    if int(row["pm25_trend_points"]) > 0:
+        factors.append(f"PM2.5 rising +{int(row['pm25_trend_points'])}")
+    if int(row["heat_points"]) > 0:
+        factors.append(f"Heat +{int(row['heat_points'])}")
+    if int(row["rain_points"]) > 0:
+        factors.append(f"Rain +{int(row['rain_points'])}")
+    if int(row["humidity_points"]) > 0:
+        factors.append(f"Humidity +{int(row['humidity_points'])}")
+    return ", ".join(factors) if factors else "Baseline (no elevated thresholds triggered)"
+
+
+def score_city_snapshot(
+    latest_df,
+    config=DEFAULT_SCORING_CONFIG,
+    dq_config=DEFAULT_DQ_CONFIG,
+    run_date=None,
+):
+    """Score city feature rows on a 0-9 risk scale while flagging insufficient data."""
     if latest_df.empty:
         raise ValueError("No feature rows found; run weather_features_dag first")
 
     scored = latest_df.copy()
-    scored["aqi_points"] = scored["aqi_max"].apply(lambda v: _aqi_to_points(v, config)).astype(int)
+    if "data_completeness_pct" in scored.columns:
+        completeness = pd.to_numeric(scored["data_completeness_pct"], errors="coerce").fillna(0.0)
+    else:
+        completeness = pd.Series(100.0, index=scored.index)
+    scored["data_completeness_pct"] = completeness
+
+    aqi_series = pd.to_numeric(scored["aqi_max"], errors="coerce")
+    has_required_data = aqi_series.notna() & (completeness >= dq_config.min_completeness_for_score)
+
+    scored["aqi_points"] = aqi_series.apply(lambda v: _aqi_to_points(v, config)).astype(int)
     scored["pm25_trend_points"] = (
-        pd.to_numeric(scored["pm25_rising_flag"], errors="coerce").fillna(0).astype(int) * config.pm25_trend_points
+        pd.to_numeric(scored["pm25_rising_flag"], errors="coerce").fillna(0).astype(int)
+        * config.pm25_trend_points
     )
-    scored["heat_points"] = (
-        pd.to_numeric(scored["heat_level"], errors="coerce").fillna(0).astype(int)
-    )
+    scored["heat_points"] = pd.to_numeric(scored["heat_level"], errors="coerce").fillna(0).astype(int)
     scored["rain_points"] = (
         pd.to_numeric(scored["rain_flag"], errors="coerce").fillna(0).astype(int) * config.rain_points
     )
     scored["humidity_points"] = (
-        pd.to_numeric(scored["humid_flag"], errors="coerce").fillna(0).astype(int) * config.humidity_points
+        pd.to_numeric(scored["humid_flag"], errors="coerce").fillna(0).astype(int)
+        * config.humidity_points
     )
-    scored["risk_score"] = scored[list(SCORE_COMPONENT_COLUMNS)].sum(axis=1).astype(int)
 
-    if (scored["risk_score"] > config.max_score).any() or (scored["risk_score"] < config.min_score).any():
+    raw_total = scored[list(SCORE_COMPONENT_COLUMNS)].sum(axis=1).astype(int)
+    if (raw_total > config.max_score).any() or (raw_total < config.min_score).any():
         raise ValueError(
             f"Calculated city risk_score is outside the required {config.min_score}-{config.max_score} range"
         )
 
+    scored["score_status"] = np.where(has_required_data, "OK", "INSUFFICIENT_DATA")
+    scored["risk_score"] = pd.Series(
+        np.where(has_required_data, raw_total, pd.NA),
+        index=scored.index,
+        dtype="Int64",
+    )
+    scored["risk_category"] = [
+        classify_risk_category(score, status)
+        for score, status in zip(scored["risk_score"], scored["score_status"])
+    ]
+
+    has_trend_window = (
+        pd.to_numeric(scored.get("pm25_rising_flag"), errors="coerce").notna()
+        if "pm25_rising_flag" in scored.columns
+        else pd.Series(False, index=scored.index)
+    )
+    has_weather = (
+        pd.to_numeric(scored.get("apparent_temp_max"), errors="coerce").notna()
+        & pd.to_numeric(scored.get("rain_sum_mm"), errors="coerce").notna()
+    )
+    scored["score_confidence"] = np.where(
+        ~has_required_data,
+        "Low",
+        np.where(
+            (completeness >= dq_config.high_confidence_completeness) & has_trend_window & has_weather,
+            "High",
+            "Medium",
+        ),
+    )
+    scored["contributing_factors"] = [
+        _describe_contributing_factors(row, row["score_status"])
+        for _, row in scored.iterrows()
+    ]
+
     if "date" in scored.columns and "score_date" not in scored.columns:
         scored["score_date"] = scored["date"]
+    scored["run_date"] = run_date if run_date is not None else ist_today()
 
     return scored[
         [
             "city",
             "risk_score",
+            "risk_category",
+            "score_status",
+            "score_confidence",
+            "data_completeness_pct",
             *SCORE_COMPONENT_COLUMNS,
+            "contributing_factors",
             "aqi_max",
             "pm25_mean",
             "apparent_temp_max",
             "rain_sum_mm",
             "score_date",
+            "run_date",
         ]
     ].copy()
+
+
+def score_historical_cities(
+    features_df,
+    config=DEFAULT_SCORING_CONFIG,
+    dq_config=DEFAULT_DQ_CONFIG,
+    run_date=None,
+):
+    """Score all historical feature rows in weather_features_final for city_score_history."""
+    scored = score_city_snapshot(
+        features_df,
+        config=config,
+        dq_config=dq_config,
+        run_date=run_date,
+    )
+    scored = scored.rename(columns={"score_date": "observation_date"})
+    cols = [
+        "observation_date",
+        "run_date",
+        "city",
+        "risk_score",
+        "risk_category",
+        "score_status",
+        "score_confidence",
+        "data_completeness_pct",
+        *SCORE_COMPONENT_COLUMNS,
+        "contributing_factors",
+    ]
+    return scored[cols].sort_values(["observation_date", "city"]).reset_index(drop=True)
+
+
+def compute_kpis_from_frames(
+    api_metrics_df,
+    dq_reports_df,
+    features_df,
+    scores_df,
+    live_df,
+    run_date=None,
+    cities=None,
+):
+    """Compute measurable business & technical KPIs from actual pipeline results."""
+    ref_date = run_date if run_date is not None else ist_today()
+    city_list = tuple(cities) if cities is not None else load_cities()
+    expected_city_count = len(city_list)
+
+    if api_metrics_df is not None and not api_metrics_df.empty:
+        api_success_pct = round(float(api_metrics_df["success"].astype(bool).mean() * 100.0), 2)
+    else:
+        api_success_pct = np.nan
+
+    if dq_reports_df is not None and not dq_reports_df.empty:
+        hourly_completeness = round(float(pd.to_numeric(dq_reports_df["completeness_pct"], errors="coerce").mean()), 2)
+        duplicate_records = int(pd.to_numeric(dq_reports_df["duplicate_records_count"], errors="coerce").fillna(0).sum())
+    else:
+        hourly_completeness = np.nan
+        duplicate_records = 0
+
+    if scores_df is not None and not scores_df.empty:
+        cities_monitored = int(scores_df["city"].nunique())
+        cities_monitored_pct = round(cities_monitored / expected_city_count * 100.0, 2) if expected_city_count else 0.0
+        daily_score_coverage = int((scores_df["score_status"] == "OK").sum()) if "score_status" in scores_df.columns else int(scores_df["risk_score"].notna().sum())
+    else:
+        cities_monitored_pct = 0.0
+        daily_score_coverage = 0
+
+    if features_df is not None and not features_df.empty:
+        historical_days = int(features_df["date"].nunique())
+    else:
+        historical_days = 0
+
+    if live_df is not None and not live_df.empty:
+        ts = pd.to_datetime(live_df["observed_at"], utc=True).sort_values().drop_duplicates()
+        diffs = ts.diff().dt.total_seconds().dropna() / 60.0
+        live_polling_interval = round(float(diffs.median()), 2) if not diffs.empty else np.nan
+    else:
+        live_polling_interval = np.nan
+
+    rows = [
+        (
+            "api_ingestion_success_rate_pct",
+            api_success_pct,
+            99.0,
+            "%",
+            "pipeline_api_metrics",
+            "SUM(CASE WHEN success THEN 1 ELSE 0 END) / COUNT(*) * 100",
+            "NO_DATA" if pd.isna(api_success_pct) else ("MET" if api_success_pct >= 99.0 else "BELOW_TARGET"),
+        ),
+        (
+            "hourly_data_completeness_pct",
+            hourly_completeness,
+            95.0,
+            "%",
+            "data_quality_reports",
+            "AVG(completeness_pct) across all datasets and cities",
+            "NO_DATA" if pd.isna(hourly_completeness) else ("MET" if hourly_completeness >= 95.0 else "BELOW_TARGET"),
+        ),
+        (
+            "cities_monitored_pct",
+            cities_monitored_pct,
+            100.0,
+            "%",
+            "city_risk_scores",
+            f"COUNT(DISTINCT city) / {expected_city_count} * 100",
+            "MET" if cities_monitored_pct >= 100.0 else "BELOW_TARGET",
+        ),
+        (
+            "live_polling_interval_minutes",
+            live_polling_interval,
+            15.0,
+            "minutes",
+            "weather_live_readings",
+            "Median minutes between consecutive distinct observed_at timestamps",
+            "NO_DATA" if pd.isna(live_polling_interval) else ("MET" if live_polling_interval <= 15.0 else "BELOW_TARGET"),
+        ),
+        (
+            "duplicate_database_records",
+            float(duplicate_records),
+            0.0,
+            "count",
+            "data_quality_reports",
+            "SUM(duplicate_records_count) across raw datasets",
+            "MET" if duplicate_records == 0 else "BELOW_TARGET",
+        ),
+        (
+            "daily_risk_score_coverage_cities",
+            float(daily_score_coverage),
+            float(expected_city_count),
+            "cities",
+            "city_risk_scores",
+            "COUNT(*) WHERE score_status = 'OK'",
+            "MET" if daily_score_coverage >= expected_city_count else "BELOW_TARGET",
+        ),
+        (
+            "historical_data_coverage_days",
+            float(historical_days),
+            60.0,
+            "days",
+            "weather_features_final",
+            "COUNT(DISTINCT date) of complete days from 60-day lookback window",
+            "MET" if historical_days >= 60 else "BELOW_TARGET",
+        ),
+    ]
+
+    return pd.DataFrame(
+        [
+            {
+                "run_date": ref_date,
+                "kpi_name": name,
+                "actual_value": val,
+                "target_value": target,
+                "unit": unit,
+                "source_table": source_table,
+                "formula": formula,
+                "kpi_status": status,
+            }
+            for name, val, target, unit, source_table, formula, status in rows
+        ]
+    )

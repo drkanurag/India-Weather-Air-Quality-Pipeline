@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import logging
 
 from airflow import DAG
 from airflow.operators.python import PythonOperator
@@ -18,6 +19,8 @@ from pipeline_utils import (
     save_dataframe,
 )
 
+
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_ARGS = {
     "owner": "airflow",
@@ -54,17 +57,20 @@ def compute_daily_weather():
             humidity_mean DOUBLE PRECISION,
             rain_sum_mm DOUBLE PRECISION,
             wind_max_kmh DOUBLE PRECISION,
+            weather_obs_count INTEGER,
             PRIMARY KEY (date, city)
         );
         """,
         """
         INSERT INTO staging.weather_daily_staging
             (date, city, temp_mean, temp_max, temp_min,
-             apparent_temp_max, humidity_mean, rain_sum_mm, wind_max_kmh)
+             apparent_temp_max, humidity_mean, rain_sum_mm,
+             wind_max_kmh, weather_obs_count)
         VALUES %s
         """,
         dataframe_records(daily),
     )
+    LOGGER.info("Computed daily weather aggregates rows=%s", len(daily))
 
 
 def compute_daily_air_quality():
@@ -91,28 +97,35 @@ def compute_daily_air_quality():
             no2_mean DOUBLE PRECISION,
             ozone_max DOUBLE PRECISION,
             aqi_max DOUBLE PRECISION,
+            aq_obs_count INTEGER,
             PRIMARY KEY (date, city)
         );
         """,
         """
         INSERT INTO staging.air_quality_daily_staging
-            (date, city, pm25_mean, pm10_mean, no2_mean, ozone_max, aqi_max)
+            (date, city, pm25_mean, pm10_mean, no2_mean,
+             ozone_max, aqi_max, aq_obs_count)
         VALUES %s
         """,
         dataframe_records(daily),
     )
+    LOGGER.info("Computed daily air-quality aggregates rows=%s", len(daily))
 
 
 def join_and_add_flags():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     merged = postgres.get_pandas_df(
         """
-        SELECT w.date, w.city, w.temp_mean, w.temp_max, w.temp_min,
+        SELECT COALESCE(w.date, a.date) AS date,
+               COALESCE(w.city, a.city) AS city,
+               w.temp_mean, w.temp_max, w.temp_min,
                w.apparent_temp_max, w.humidity_mean, w.rain_sum_mm, w.wind_max_kmh,
-               a.pm25_mean, a.pm10_mean, a.no2_mean, a.ozone_max, a.aqi_max
+               w.weather_obs_count,
+               a.pm25_mean, a.pm10_mean, a.no2_mean, a.ozone_max, a.aqi_max,
+               a.aq_obs_count
         FROM staging.weather_daily_staging AS w
-        INNER JOIN staging.air_quality_daily_staging AS a USING (date, city)
-        ORDER BY w.city, w.date
+        FULL OUTER JOIN staging.air_quality_daily_staging AS a USING (date, city)
+        ORDER BY city, date
         """
     )
     prepared = add_feature_flags(merged)
@@ -130,6 +143,7 @@ def join_and_add_flags():
         """,
         dataframe_records(prepared),
     )
+    LOGGER.info("Prepared daily feature table rows=%s", len(prepared))
 
 
 def load_and_export():

@@ -1,39 +1,46 @@
-# India Weather and Air Quality Pipeline
+# India Weather and Air Quality Intelligence Pipeline
 
-Daily batch and 15-minute micro-batch weather and air-quality analytics pipeline for 8 Indian cities using **Open-Meteo APIs**, **Apache Airflow (`2.9.2`)**, **PostgreSQL (`15-alpine`)**, **CSV snapshots**, and **Metabase (`v0.50.32`)**.
+An end-to-end **daily batch** and **15-minute micro-batch** weather and air-quality intelligence pipeline for eight Indian cities (`Delhi`, `Mumbai`, `Bengaluru`, `Chennai`, `Kolkata`, `Hyderabad`, `Pune`, `Ahmedabad`) built with **Open-Meteo APIs**, **Apache Airflow 2.9.2**, **PostgreSQL 15**, **CSV snapshots**, and **Metabase**.
 
 ## Quick Start
 
-All Docker Compose, Airflow DAG, database initialization, Metabase, and test files live in [`weather-pipeline-simple/`](weather-pipeline-simple/README.md).
+All Docker Compose, configuration, Airflow DAG, database initialization, Metabase provisioning, and test files live in [`weather-pipeline-simple/`](weather-pipeline-simple/README.md).
 
 **Windows PowerShell:**
 ```powershell
 cd weather-pipeline-simple
 Copy-Item .env.example .env
+# Generate AIRFLOW_FERNET_KEY and update placeholders in .env:
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 docker compose up --build -d
 docker compose ps
 ```
 
-**macOS / Linux / Codespaces:**
+**macOS / Linux:**
 ```bash
 cd weather-pipeline-simple
 cp .env.example .env
-chmod -R 777 logs data
+python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# On Linux, ensure Airflow UID 50000 owns logs/ and data/:
+# sudo chown -R 50000:0 logs data && chmod -R u+rwX,g+rwX logs data
 docker compose up --build -d
 docker compose ps
 ```
 
-- **Airflow UI**: [http://localhost:8081](http://localhost:8081) (`admin` / `admin` by default; DAGs start unpaused)
-- **Metabase UI**: [http://localhost:3000](http://localhost:3000) (`MB_REPORT_TIMEZONE=Asia/Kolkata`, database `weather_pipeline_db`)
+- **Airflow UI**: `http://127.0.0.1:8081` (DAGs start unpaused; trigger `weather_master_pipeline_dag` and `weather_live_dag`)
+- **Metabase UI**: `http://127.0.0.1:3000` (**India Environmental Intelligence Dashboard**, `Asia/Kolkata` timezone, read-only `metabase_ro` DB account)
 
-> **Metabase Image Tag Note:** `docker-compose.yml` uses `metabase/metabase:v0.50.32`. Run `docker pull metabase/metabase:v0.50.32` before starting the stack and replace the tag in `docker-compose.yml` with a valid Metabase release tag if the pull fails.
+> **Metabase Image Tag Note:** `docker-compose.yml` uses `metabase/metabase:v0.50.32`. Run `docker pull metabase/metabase:v0.50.32` before starting the stack and replace the tag with a valid Metabase release tag if the pull fails.
 
-## Requirements-to-Evidence
+## Key Capabilities
+- **7 Airflow DAGs**: `weather_master_pipeline_dag`, `weather_ingestion_dag`, `weather_data_quality_dag`, `weather_features_dag`, `weather_scoring_dag`, `weather_live_dag`, plus optional `weather_forecast_analytics_dag`.
+- **Automated Data Quality Gate**: Validates completeness, missing values, duplicates, variable ranges, and timestamps into `data_quality_reports` and `data/quality/data_quality_report_<date>.csv` before feature engineering runs.
+- **Timestamp-Aware Live Sync**: Preserves separate weather and air-quality observation timestamps with tolerance/staleness flagging (`weather_live_readings`, 30-day retention).
+- **Calendar-Aware Features & Historical Scoring**: Continuous calendar rolling PM2.5 averages, completeness %, DoD/WoW deltas, `0–9` risk scoring with `Low`/`Moderate`/`High`/`Severe`/`Insufficient Data` categories, confidence indicators, and full 60-day historical scoring (`city_score_history`).
+- **Measurable KPIs**: Actual vs. target metrics stored in `pipeline_kpi_metrics` and `data/kpis/pipeline_kpis_<date>.csv`.
+- **23-Card Metabase Dashboard**: 8 KPI summary cards, 12 analytical visualisations, 3 DQ/KPI/sync tables, and 4 Field Filters provisioned via `weather-pipeline-simple/metabase/setup_metabase.py`.
 
-| Requirement | Evidence |
-|---|---|
-| API source (batch, stream, or both) | Open-Meteo Weather & Air Quality APIs (`weather-pipeline-simple/dags/pipeline_utils.py`): **BOTH** — 60-day hourly batch + 15-minute micro-batch polling |
-| 3+ DAGs with 3+ CSV outcomes | 5 DAGs in `weather-pipeline-simple/dags/` writing CSVs to `data/raw/`, `data/features/`, `data/scores/`, `data/dashboard/`, and `data/live/` |
-| Metabase dashboard | Metabase `v0.50.32` in `docker-compose.yml`, 6-card dashboard **India Weather and Air Quality Daily** in `weather-pipeline-simple/metabase/cards.md` and `setup_metabase.py` |
+## Attribution
+Weather and air-quality data by [Open-Meteo.com](https://open-meteo.com/), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
-For full architecture, data dictionary, feature/scoring rules, Metabase setup, testing, troubleshooting, and Open-Meteo CC BY 4.0 attribution, see [`weather-pipeline-simple/README.md`](weather-pipeline-simple/README.md).
+For full architecture, data dictionary, feature & scoring formulas, Metabase card SQL, testing, troubleshooting, and limitations, see [`weather-pipeline-simple/README.md`](weather-pipeline-simple/README.md).

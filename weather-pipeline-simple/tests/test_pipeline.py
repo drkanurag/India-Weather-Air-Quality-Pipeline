@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -15,27 +16,54 @@ for path_dir in (DAGS_DIR, METABASE_DIR):
     if str(path_dir) not in sys.path:
         sys.path.insert(0, str(path_dir))
 
+from analytics_utils import (  # noqa: E402
+    detect_environmental_anomalies,
+    forecast_pm25_next_day,
+    parse_7d_weather_forecast,
+)
 from pipeline_utils import (  # noqa: E402
+    AIR_QUALITY_CURRENT_VARS,
     AIR_QUALITY_HOURLY_VARS,
     CITIES,
+    DEFAULT_DQ_CONFIG,
     DEFAULT_SCORING_CONFIG,
     FEATURE_COLUMNS,
     IST,
+    WEATHER_CURRENT_VARS,
     WEATHER_ENDPOINT,
     WEATHER_HOURLY_VARS,
+    _http_session,
+    add_feature_flags,
     build_daily_features,
     build_feature_create_sql,
     classify_aqi_category,
+    classify_risk_category,
+    compute_kpis_from_frames,
     dataframe_records,
+    deduplicate_hourly_frame,
     fetch_open_meteo_json,
+    fetch_open_meteo_with_metrics,
+    load_cities,
     parse_open_meteo_response,
+    replace_table,
+    save_dataframe,
     score_city_snapshot,
+    score_historical_cities,
+    synchronize_live_readings,
+    upsert_table,
+    validate_hourly_dataset,
 )
-from setup_metabase import build_field_filter_tag  # noqa: E402
+from setup_metabase import (  # noqa: E402
+    DASHBOARD_NAME,
+    REQUIRED_FIELDS,
+    build_field_filter_tag,
+    card_definitions,
+    dashboard_parameters,
+)
 
 
 class PipelineUtilsTests(unittest.TestCase):
-    def test_cities_match_plan(self):
+    def test_cities_match_plan_and_configurable(self):
         self.assertEqual(len(CITIES), 8)
         expected_names = {
             "Delhi",
@@ -51,6 +79,54 @@ class PipelineUtilsTests(unittest.TestCase):
         for city in CITIES:
             self.assertTrue(6.0 <= city["latitude"] <= 38.0)
             self.assertTrue(68.0 <= city["longitude"] <= 98.0)
+
+        with patch.dict(
+            os.environ,
+            {"PIPELINE_CITIES_JSON": '[{"name": "Jaipur", "latitude": 26.9124, "longitude": 75.7873}]'},
+        ):
+            custom = load_cities()
+            self.assertEqual(len(custom), 1)
+            self.assertEqual(custom[0]["name"], "Jaipur")
+
+    def test_http_session_retry_and_backoff_config(self):
+        session = _http_session()
+        adapter = session.get_adapter("https://")
+        self.assertEqual(adapter.max_retries.total, 3)
+        self.assertEqual(adapter.max_retries.backoff_factor, 1.0)
+        self.assertIn(429, adapter.max_retries.status_forcelist)
+
+    def test_fetch_open_meteo_with_metrics_success_and_http_400_reason(self):
+        mock_ok = MagicMock()
+        mock_ok.status_code = 200
+        mock_ok.json.return_value = [{"hourly": {"time": []}} for _ in range(8)]
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.get.return_value = mock_ok
+
+        with patch("pipeline_utils._http_session", return_value=mock_session):
+            payload, metric = fetch_open_meteo_with_metrics(
+                WEATHER_ENDPOINT, {"hourly": "temperature_2m"}, dataset_name="weather_hourly"
+            )
+            self.assertEqual(len(payload), 8)
+            self.assertTrue(metric["success"])
+            self.assertEqual(metric["http_status"], 200)
+            self.assertEqual(metric["records_fetched"], 8)
+
+        mock_err = MagicMock()
+        mock_err.status_code = 400
+        mock_err.json.return_value = {
+            "error": True,
+            "reason": "Parameter 'hourly' contains unknown variable",
+        }
+        mock_session.get.return_value = mock_err
+
+        with patch("pipeline_utils._http_session", return_value=mock_session):
+            with self.assertRaisesRegex(
+                ValueError, "Parameter 'hourly' contains unknown variable"
+            ) as ctx:
+                fetch_open_meteo_json(WEATHER_ENDPOINT, {"hourly": "invalid_var"})
+            self.assertFalse(ctx.exception.api_metric["success"])
+            self.assertEqual(ctx.exception.api_metric["http_status"], 400)
 
     def test_parse_open_meteo_response_and_drop_future_hours(self):
         now_ist = datetime(2026, 12, 10, 10, 0, tzinfo=IST)
@@ -106,8 +182,107 @@ class PipelineUtilsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Length mismatch"):
             parse_open_meteo_response(mismatch_payload, AIR_QUALITY_HOURLY_VARS, mode="hourly", now_ist=now_ist)
 
-    def test_aqi_category_boundaries(self):
-        cases = [
+    def test_duplicate_detection_and_data_quality_checks(self):
+        now_ist = datetime(2026, 12, 10, 12, 0, tzinfo=IST)
+        today_ist = date(2026, 12, 10)
+        rows = []
+        for city in CITIES:
+            for hour in range(24):
+                rows.append(
+                    {
+                        "observed_at": datetime(2026, 12, 9, hour, 0, tzinfo=IST),
+                        "city": city["name"],
+                        "temperature_2m": 25.0,
+                        "relative_humidity_2m": 60.0,
+                        "apparent_temperature": 26.0,
+                        "precipitation": 0.0,
+                        "wind_speed_10m": 8.0,
+                    }
+                )
+        # Inject duplicate, out-of-range temperature, and future timestamp for Delhi.
+        rows.append(dict(rows[0]))
+        rows[1]["temperature_2m"] = 99.0
+        rows.append(
+            {
+                "observed_at": datetime(2026, 12, 10, 18, 0, tzinfo=IST),
+                "city": "Delhi",
+                "temperature_2m": 28.0,
+                "relative_humidity_2m": 55.0,
+                "apparent_temperature": 29.0,
+                "precipitation": 0.0,
+                "wind_speed_10m": 10.0,
+            }
+        )
+        raw_df = pd.DataFrame(rows)
+        report_df, summary = validate_hourly_dataset(
+            raw_df,
+            "weather_raw_hourly",
+            WEATHER_HOURLY_VARS,
+            now_ist=now_ist,
+            today_ist=today_ist,
+        )
+        self.assertEqual(summary["duplicate_records_count"], 1)
+        self.assertEqual(summary["out_of_range_count"], 1)
+        self.assertEqual(summary["future_timestamp_count"], 1)
+        self.assertEqual(summary["quality_status"], "CRITICAL_FAIL")
+        self.assertEqual(len(report_df), 8)
+
+        deduped, dup_count = deduplicate_hourly_frame(raw_df)
+        self.assertEqual(dup_count, 1)
+        self.assertEqual(len(deduped), len(raw_df) - 1)
+
+    def test_timestamp_synchronisation_tolerance_and_stale_flagging(self):
+        ref_now = datetime(2026, 12, 10, 12, 0, tzinfo=IST)
+        w_df = pd.DataFrame(
+            [
+                {
+                    "observed_at": datetime(2026, 12, 10, 11, 45, tzinfo=IST),
+                    "city": "Delhi",
+                    **{k: 25.0 for k in WEATHER_CURRENT_VARS},
+                },
+                {
+                    "observed_at": datetime(2026, 12, 10, 11, 45, tzinfo=IST),
+                    "city": "Mumbai",
+                    **{k: 30.0 for k in WEATHER_CURRENT_VARS},
+                },
+                {
+                    "observed_at": datetime(2026, 12, 10, 9, 0, tzinfo=IST),
+                    "city": "Pune",
+                    **{k: 22.0 for k in WEATHER_CURRENT_VARS},
+                },
+            ]
+        )
+        aq_df = pd.DataFrame(
+            [
+                {
+                    "observed_at": datetime(2026, 12, 10, 11, 0, tzinfo=IST),
+                    "city": "Delhi",
+                    **{k: 80.0 for k in AIR_QUALITY_CURRENT_VARS},
+                },
+                {
+                    "observed_at": datetime(2026, 12, 10, 9, 30, tzinfo=IST),
+                    "city": "Mumbai",
+                    **{k: 60.0 for k in AIR_QUALITY_CURRENT_VARS},
+                },
+                {
+                    "observed_at": datetime(2026, 12, 10, 9, 0, tzinfo=IST),
+                    "city": "Pune",
+                    **{k: 50.0 for k in AIR_QUALITY_CURRENT_VARS},
+                },
+            ]
+        )
+        synced = synchronize_live_readings(
+            w_df, aq_df, tolerance_minutes=60.0, stale_minutes=90.0, now_ist=ref_now
+        ).set_index("city")
+        self.assertEqual(synced.loc["Delhi", "sync_status"], "AQ_TOLERANCE_LAG")
+        self.assertFalse(synced.loc["Delhi", "is_stale_or_mismatched"])
+        self.assertEqual(synced.loc["Mumbai", "sync_status"], "MISMATCHED")
+        self.assertTrue(synced.loc["Mumbai", "is_stale_or_mismatched"])
+        self.assertEqual(synced.loc["Pune", "sync_status"], "STALE")
+        self.assertTrue(synced.loc["Pune", "is_stale_or_mismatched"])
+
+    def test_aqi_and_risk_category_boundaries(self):
+        aqi_cases = [
             (50, "Good"),
             (51, "Moderate"),
             (100, "Moderate"),
@@ -119,27 +294,44 @@ class PipelineUtilsTests(unittest.TestCase):
             (300, "Very Unhealthy"),
             (301, "Hazardous"),
         ]
-        for value, expected in cases:
-            self.assertEqual(classify_aqi_category(value), expected, f"Failed for AQI={value}")
+        for value, expected in aqi_cases:
+            self.assertEqual(classify_aqi_category(value), expected)
         self.assertIsNone(classify_aqi_category(np.nan))
 
-    def test_daily_aggregation_and_feature_thresholds(self):
-        today_ist = date(2026, 12, 16)
+        risk_cases = [
+            (0, "OK", "Low"),
+            (2, "OK", "Low"),
+            (3, "OK", "Moderate"),
+            (4, "OK", "Moderate"),
+            (5, "OK", "High"),
+            (6, "OK", "High"),
+            (7, "OK", "Severe"),
+            (9, "OK", "Severe"),
+            (None, "INSUFFICIENT_DATA", "Insufficient Data"),
+        ]
+        for score, status, expected in risk_cases:
+            self.assertEqual(classify_risk_category(score, status), expected)
+
+    def test_daily_aggregation_calendar_rolling_and_missing_values(self):
+        today_ist = date(2026, 12, 20)
         weather_rows = []
         aq_rows = []
-        for day_offset in range(16):
+        # Create 19 days, omitting day_offset == 10 to test calendar-aware shifting across gaps.
+        for day_offset in range(20):
+            if day_offset == 10:
+                continue
             day = date(2026, 12, 1) + timedelta(days=day_offset)
-            for hour in (6, 14):
+            for hour in range(24):
                 ts = datetime(day.year, day.month, day.day, hour, 0, tzinfo=IST)
-                is_last_complete = day_offset == 14
+                is_last_complete = day_offset == 18
                 weather_rows.append(
                     {
                         "observed_at": ts,
                         "city": "Delhi",
-                        "temperature_2m": 30.0,
+                        "temperature_2m": 32.0 if is_last_complete else 30.0,
                         "relative_humidity_2m": 80.0 if is_last_complete else 50.0,
                         "apparent_temperature": 40.0 if is_last_complete else 35.0,
-                        "precipitation": 10.0 if is_last_complete else 0.0,
+                        "precipitation": 1.0 if is_last_complete else 0.0,
                         "wind_speed_10m": 12.0,
                     }
                 )
@@ -148,7 +340,7 @@ class PipelineUtilsTests(unittest.TestCase):
                         "observed_at": ts,
                         "city": "Delhi",
                         "pm10": 80.0,
-                        "pm2_5": 60.0 if day_offset >= 8 else 40.0,
+                        "pm2_5": 65.0 if day_offset >= 12 else 40.0,
                         "nitrogen_dioxide": 25.0,
                         "ozone": 45.0,
                         "us_aqi": 155.0,
@@ -162,25 +354,49 @@ class PipelineUtilsTests(unittest.TestCase):
         )
         self.assertEqual(list(features.columns), list(FEATURE_COLUMNS))
         self.assertNotIn(today_ist, set(features["date"]))
-        self.assertEqual(len(features), 15)
+        self.assertEqual(len(features), 18)
 
         latest = features.sort_values("date").iloc[-1]
         self.assertEqual(latest["heat_level"], 2)
         self.assertEqual(latest["rain_flag"], 1)
         self.assertEqual(latest["humid_flag"], 1)
         self.assertEqual(latest["pm25_rising_flag"], 1)
-        self.assertEqual(latest["aqi_category"], "Unhealthy")
+        self.assertEqual(latest["data_completeness_pct"], 100.0)
+        self.assertAlmostEqual(latest["temp_dod_change"], 2.0)
 
-        day_one = features.sort_values("date").iloc[0]
-        self.assertEqual(day_one["heat_level"], 1)
-        self.assertEqual(day_one["rain_flag"], 0)
-        self.assertEqual(day_one["humid_flag"], 0)
+        # Verify genuine zero rain vs unavailable rain.
+        merged_missing = pd.DataFrame(
+            [
+                {
+                    "date": date(2026, 12, 1),
+                    "city": "Pune",
+                    "temp_mean": 25.0,
+                    "temp_max": 28.0,
+                    "temp_min": 21.0,
+                    "apparent_temp_max": np.nan,
+                    "humidity_mean": np.nan,
+                    "rain_sum_mm": np.nan,
+                    "wind_max_kmh": 10.0,
+                    "pm25_mean": 20.0,
+                    "pm10_mean": 40.0,
+                    "no2_mean": 10.0,
+                    "ozone_max": 30.0,
+                    "aqi_max": 50.0,
+                    "weather_obs_count": 24,
+                    "aq_obs_count": 24,
+                }
+            ]
+        )
+        flagged = add_feature_flags(merged_missing)
+        self.assertTrue(pd.isna(flagged.iloc[0]["rain_flag"]))
+        self.assertTrue(pd.isna(flagged.iloc[0]["heat_level"]))
+        self.assertTrue(pd.isna(flagged.iloc[0]["pm25_rising_flag"]))
 
-    def test_scoring_min_max_and_missing_values(self):
+    def test_scoring_min_max_insufficient_data_and_history(self):
         df = pd.DataFrame(
             [
                 {
-                    "date": date(2026, 12, 9),
+                    "date": date(2026, 12, 8),
                     "city": "MaxRisk",
                     "aqi_max": 250.0,
                     "pm25_mean": 120.0,
@@ -190,6 +406,7 @@ class PipelineUtilsTests(unittest.TestCase):
                     "heat_level": 2,
                     "rain_flag": 1,
                     "humid_flag": 1,
+                    "data_completeness_pct": 100.0,
                 },
                 {
                     "date": date(2026, 12, 9),
@@ -202,26 +419,104 @@ class PipelineUtilsTests(unittest.TestCase):
                     "heat_level": 0,
                     "rain_flag": 0,
                     "humid_flag": 0,
+                    "data_completeness_pct": 100.0,
                 },
                 {
                     "date": date(2026, 12, 9),
-                    "city": "MissingData",
+                    "city": "MissingAqi",
                     "aqi_max": np.nan,
                     "pm25_mean": np.nan,
-                    "apparent_temp_max": np.nan,
-                    "rain_sum_mm": np.nan,
-                    "pm25_rising_flag": np.nan,
-                    "heat_level": np.nan,
-                    "rain_flag": np.nan,
-                    "humid_flag": np.nan,
+                    "apparent_temp_max": 30.0,
+                    "rain_sum_mm": 0.0,
+                    "pm25_rising_flag": 0,
+                    "heat_level": 0,
+                    "rain_flag": 0,
+                    "humid_flag": 0,
+                    "data_completeness_pct": 100.0,
+                },
+                {
+                    "date": date(2026, 12, 9),
+                    "city": "LowCompleteness",
+                    "aqi_max": 40.0,
+                    "pm25_mean": 15.0,
+                    "apparent_temp_max": 28.0,
+                    "rain_sum_mm": 0.0,
+                    "pm25_rising_flag": 0,
+                    "heat_level": 0,
+                    "rain_flag": 0,
+                    "humid_flag": 0,
+                    "data_completeness_pct": 50.0,
                 },
             ]
         )
-        scores = score_city_snapshot(df, DEFAULT_SCORING_CONFIG).set_index("city")
+        scores = score_city_snapshot(df, DEFAULT_SCORING_CONFIG, DEFAULT_DQ_CONFIG).set_index("city")
         self.assertEqual(scores.loc["MaxRisk", "risk_score"], 9)
+        self.assertEqual(scores.loc["MaxRisk", "risk_category"], "Severe")
         self.assertEqual(scores.loc["MinRisk", "risk_score"], 0)
-        self.assertEqual(scores.loc["MissingData", "risk_score"], 0)
-        self.assertEqual(scores.loc["MissingData", "aqi_points"], 0)
+        self.assertEqual(scores.loc["MinRisk", "risk_category"], "Low")
+        self.assertTrue(pd.isna(scores.loc["MissingAqi", "risk_score"]))
+        self.assertEqual(scores.loc["MissingAqi", "score_status"], "INSUFFICIENT_DATA")
+        self.assertEqual(scores.loc["MissingAqi", "risk_category"], "Insufficient Data")
+        self.assertTrue(pd.isna(scores.loc["LowCompleteness", "risk_score"]))
+
+        hist = score_historical_cities(df)
+        self.assertEqual(len(hist), 4)
+        self.assertIn("observation_date", hist.columns)
+        self.assertIn("run_date", hist.columns)
+
+    def test_database_transactions_and_csv_export(self):
+        mock_cursor = MagicMock()
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cursor
+        mock_hook = MagicMock()
+        mock_hook.get_conn.return_value = mock_conn
+
+        with patch("pipeline_utils.execute_values") as mock_exec_values:
+            replace_table(mock_hook, "CREATE TABLE t();", "INSERT INTO t VALUES %s", [(1, "Delhi")])
+            mock_exec_values.assert_called_once()
+            mock_conn.commit.assert_called_once()
+
+            upsert_table(mock_hook, "CREATE TABLE t();", "INSERT INTO t VALUES %s ON CONFLICT DO NOTHING", [(1, "Delhi")])
+            self.assertEqual(mock_conn.commit.call_count, 2)
+
+        with self.assertRaisesRegex(ValueError, "empty CSV"):
+            save_dataframe(pd.DataFrame(), "raw/empty.csv")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("file_store.DATA_DIR", tmpdir):
+                out_path = save_dataframe(pd.DataFrame([{"city": "Delhi", "risk_score": 5}]), "scores/test.csv")
+                self.assertTrue(Path(out_path).exists())
+                loaded = pd.read_csv(out_path)
+                self.assertEqual(loaded.loc[0, "city"], "Delhi")
+
+    def test_kpi_calculation_accuracy(self):
+        api_df = pd.DataFrame({"success": [True, True, True, False]})
+        dq_df = pd.DataFrame({"completeness_pct": [96.0, 98.0], "duplicate_records_count": [0, 0]})
+        features_df = pd.DataFrame(
+            {"date": [date(2026, 12, 1) + timedelta(days=i) for i in range(60)], "city": ["Delhi"] * 60}
+        )
+        scores_df = pd.DataFrame(
+            [{"city": c["name"], "risk_score": 3, "score_status": "OK"} for c in CITIES]
+        )
+        live_df = pd.DataFrame(
+            {
+                "observed_at": [
+                    datetime(2026, 12, 10, 10, 0, tzinfo=IST),
+                    datetime(2026, 12, 10, 10, 15, tzinfo=IST),
+                    datetime(2026, 12, 10, 10, 30, tzinfo=IST),
+                ]
+            }
+        )
+        kpis = compute_kpis_from_frames(
+            api_df, dq_df, features_df, scores_df, live_df, run_date=date(2026, 12, 10)
+        ).set_index("kpi_name")
+        self.assertEqual(kpis.loc["api_ingestion_success_rate_pct", "actual_value"], 75.0)
+        self.assertEqual(kpis.loc["api_ingestion_success_rate_pct", "kpi_status"], "BELOW_TARGET")
+        self.assertEqual(kpis.loc["hourly_data_completeness_pct", "kpi_status"], "MET")
+        self.assertEqual(kpis.loc["cities_monitored_pct", "actual_value"], 100.0)
+        self.assertEqual(kpis.loc["live_polling_interval_minutes", "actual_value"], 15.0)
+        self.assertEqual(kpis.loc["duplicate_database_records", "actual_value"], 0.0)
+        self.assertEqual(kpis.loc["historical_data_coverage_days", "kpi_status"], "MET")
 
     def test_dataframe_records_converts_nulls_and_numpy_types(self):
         df = pd.DataFrame(
@@ -238,33 +533,23 @@ class PipelineUtilsTests(unittest.TestCase):
         self.assertIsInstance(records[0][2], float)
         self.assertEqual(type(records[0][3]).__name__, "datetime")
 
-    def test_fetch_open_meteo_json_preserves_http_400_reason(self):
-        mock_response = MagicMock()
-        mock_response.status_code = 400
-        mock_response.json.return_value = {
-            "error": True,
-            "reason": "Parameter 'hourly' contains unknown variable",
-        }
-        mock_session = MagicMock()
-        mock_session.__enter__.return_value = mock_session
-        mock_session.get.return_value = mock_response
-
-        with patch("pipeline_utils._http_session", return_value=mock_session):
-            with self.assertRaisesRegex(
-                ValueError, "Parameter 'hourly' contains unknown variable"
-            ):
-                fetch_open_meteo_json(WEATHER_ENDPOINT, {"hourly": "invalid_var"})
-
-    def test_build_field_filter_tag_structure(self):
+    def test_metabase_dashboard_and_field_filter_mappings(self):
+        self.assertEqual(DASHBOARD_NAME, "India Environmental Intelligence Dashboard")
         city_tag = build_field_filter_tag("city-aqi", "city", "City", 42, "string/=")
         self.assertEqual(city_tag["type"], "dimension")
         self.assertEqual(city_tag["widget-type"], "string/=")
         self.assertEqual(city_tag["dimension"], ["field", 42, None])
 
-        date_tag = build_field_filter_tag("date-aqi", "date_range", "Date range", 99, "date/all-options")
-        self.assertEqual(date_tag["type"], "dimension")
-        self.assertEqual(date_tag["widget-type"], "date/all-options")
-        self.assertEqual(date_tag["dimension"], ["field", 99, None])
+        fake_field_ids = {pair: idx + 1 for idx, pair in enumerate(REQUIRED_FIELDS)}
+        cards = card_definitions(1, fake_field_ids)
+        # 8 KPI cards + 12 analytical visualisations + 3 DQ/KPI/sync cards = 23 cards.
+        self.assertEqual(len(cards), 23)
+        param_ids = {p["id"] for p in dashboard_parameters()}
+        self.assertEqual(param_ids, {"city-param", "date-param", "risk-cat-param", "aqi-cat-param"})
+        for card in cards:
+            for mapping in card["parameter_mappings"]:
+                self.assertIn(mapping["parameter_id"], param_ids)
+                self.assertEqual(mapping["target"][0], "dimension")
 
     def test_build_feature_create_sql_contains_all_columns_and_pk(self):
         ddl = build_feature_create_sql("weather_features_final", primary_key=("date", "city"))
@@ -278,6 +563,48 @@ class PipelineUtilsTests(unittest.TestCase):
         ]
         self.assertEqual(col_lines, list(FEATURE_COLUMNS))
 
+    def test_optional_analytics_forecast_and_anomalies(self):
+        forecast_payload = [
+            {
+                "daily": {
+                    "time": ["2026-12-11", "2026-12-12"],
+                    "temperature_2m_max": [25.0, 26.0],
+                    "temperature_2m_min": [12.0, 13.0],
+                    "apparent_temperature_max": [24.0, 25.0],
+                    "precipitation_sum": [0.0, 2.0],
+                    "wind_speed_10m_max": [10.0, 11.0],
+                }
+            }
+            for _ in range(8)
+        ]
+        f_df = parse_7d_weather_forecast(forecast_payload)
+        self.assertEqual(len(f_df), 16)
+        self.assertTrue(f_df["is_forecast"].all())
+
+        rows = []
+        for i in range(30):
+            rows.append(
+                {
+                    "date": date(2026, 11, 1) + timedelta(days=i),
+                    "city": "Delhi",
+                    "pm25_mean": 300.0 if i == 29 else 40.0 + (i % 4),
+                    "pm25_7d_avg": 45.0,
+                    "temp_mean": 25.0 + (i % 3),
+                    "temp_max": 30.0,
+                    "humidity_mean": 60.0,
+                    "wind_max_kmh": 10.0,
+                    "aqi_max": 350.0 if i == 29 else 80.0 + (i % 5),
+                }
+            )
+        hist_df = pd.DataFrame(rows)
+        ml_preds = forecast_pm25_next_day(hist_df)
+        self.assertEqual(len(ml_preds), 1)
+        self.assertTrue(ml_preds.iloc[0]["is_forecast"])
+
+        anomalies = detect_environmental_anomalies(hist_df)
+        self.assertFalse(anomalies.empty)
+        self.assertIn("pm25_mean", set(anomalies["metric_name"]))
+
 
 class DagStructureTests(unittest.TestCase):
     def test_airflow_dags_match_plan(self):
@@ -290,18 +617,26 @@ class DagStructureTests(unittest.TestCase):
         expected_schedules = {
             "weather_master_pipeline_dag": "30 0 * * *",
             "weather_ingestion_dag": None,
+            "weather_data_quality_dag": None,
             "weather_features_dag": None,
             "weather_scoring_dag": None,
             "weather_live_dag": "*/15 * * * *",
+            "weather_forecast_analytics_dag": "0 1 * * *",
         }
         expected_edges = {
             "weather_master_pipeline_dag": [
-                ("trigger_ingestion", "trigger_features"),
+                ("trigger_ingestion", "trigger_data_quality"),
+                ("trigger_data_quality", "trigger_features"),
                 ("trigger_features", "trigger_scoring"),
             ],
             "weather_ingestion_dag": [
                 ("fetch_weather_hourly", "load_to_postgres"),
                 ("fetch_air_quality_hourly", "load_to_postgres"),
+            ],
+            "weather_data_quality_dag": [
+                ("validate_weather_quality", "evaluate_api_and_build_report"),
+                ("validate_air_quality", "evaluate_api_and_build_report"),
+                ("evaluate_api_and_build_report", "gate_downstream_pipeline"),
             ],
             "weather_features_dag": [
                 ("compute_daily_weather", "compute_daily_air_quality"),
@@ -312,11 +647,16 @@ class DagStructureTests(unittest.TestCase):
                 ("score_latest_rows", "build_latest_snapshot"),
                 ("build_latest_snapshot", "build_top_risk_cities"),
                 ("build_top_risk_cities", "append_score_history"),
-                ("append_score_history", "load_and_export"),
+                ("append_score_history", "compute_pipeline_kpis"),
+                ("compute_pipeline_kpis", "load_and_export"),
             ],
             "weather_live_dag": [
                 ("fetch_live_readings", "append_to_postgres"),
                 ("append_to_postgres", "export_live_csv"),
+            ],
+            "weather_forecast_analytics_dag": [
+                ("fetch_7d_weather_forecast", "run_pm25_forecast_and_anomalies"),
+                ("run_pm25_forecast_and_anomalies", "export_analytics_csv"),
             ],
         }
         self.assertEqual(set(dagbag.dags.keys()), set(expected_edges.keys()))
