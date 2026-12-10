@@ -5,9 +5,12 @@ from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
 from pipeline_utils import (
+    FEATURE_COLUMNS,
     add_feature_flags,
     aggregate_daily_air_quality,
     aggregate_daily_weather,
+    build_feature_alter_statements,
+    build_feature_create_sql,
     dataframe_records,
     ist_today,
     replace_table,
@@ -116,41 +119,14 @@ def join_and_add_flags():
 
     replace_table(
         postgres,
-        """
+        f"""
         CREATE SCHEMA IF NOT EXISTS staging;
         DROP TABLE IF EXISTS staging.weather_features_prepared;
-        CREATE TABLE staging.weather_features_prepared (
-            date DATE NOT NULL,
-            city TEXT NOT NULL,
-            temp_mean DOUBLE PRECISION,
-            temp_max DOUBLE PRECISION,
-            temp_min DOUBLE PRECISION,
-            apparent_temp_max DOUBLE PRECISION,
-            humidity_mean DOUBLE PRECISION,
-            rain_sum_mm DOUBLE PRECISION,
-            wind_max_kmh DOUBLE PRECISION,
-            pm25_mean DOUBLE PRECISION,
-            pm10_mean DOUBLE PRECISION,
-            no2_mean DOUBLE PRECISION,
-            ozone_max DOUBLE PRECISION,
-            aqi_max DOUBLE PRECISION,
-            aqi_category TEXT,
-            pm25_7d_avg DOUBLE PRECISION,
-            pm25_prev_7d_avg DOUBLE PRECISION,
-            pm25_rising_flag INTEGER,
-            heat_level INTEGER,
-            rain_flag INTEGER,
-            humid_flag INTEGER,
-            PRIMARY KEY (date, city)
-        );
+        {build_feature_create_sql("staging.weather_features_prepared", primary_key=("date", "city"))}
         """,
-        """
-        INSERT INTO staging.weather_features_prepared (
-            date, city, temp_mean, temp_max, temp_min, apparent_temp_max,
-            humidity_mean, rain_sum_mm, wind_max_kmh, pm25_mean, pm10_mean,
-            no2_mean, ozone_max, aqi_max, aqi_category, pm25_7d_avg,
-            pm25_prev_7d_avg, pm25_rising_flag, heat_level, rain_flag, humid_flag
-        ) VALUES %s
+        f"""
+        INSERT INTO staging.weather_features_prepared ({', '.join(FEATURE_COLUMNS)})
+        VALUES %s
         """,
         dataframe_records(prepared),
     )
@@ -158,39 +134,16 @@ def join_and_add_flags():
 
 def load_and_export():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+    feature_cols = ", ".join(FEATURE_COLUMNS)
     run_sql_statements(
         postgres,
         [
-            """
-            CREATE TABLE IF NOT EXISTS weather_features_final (
-                date DATE NOT NULL,
-                city TEXT NOT NULL,
-                temp_mean DOUBLE PRECISION,
-                temp_max DOUBLE PRECISION,
-                temp_min DOUBLE PRECISION,
-                apparent_temp_max DOUBLE PRECISION,
-                humidity_mean DOUBLE PRECISION,
-                rain_sum_mm DOUBLE PRECISION,
-                wind_max_kmh DOUBLE PRECISION,
-                pm25_mean DOUBLE PRECISION,
-                pm10_mean DOUBLE PRECISION,
-                no2_mean DOUBLE PRECISION,
-                ozone_max DOUBLE PRECISION,
-                aqi_max DOUBLE PRECISION,
-                aqi_category TEXT,
-                pm25_7d_avg DOUBLE PRECISION,
-                pm25_prev_7d_avg DOUBLE PRECISION,
-                pm25_rising_flag INTEGER,
-                heat_level INTEGER,
-                rain_flag INTEGER,
-                humid_flag INTEGER,
-                PRIMARY KEY (date, city)
-            )
-            """,
+            build_feature_create_sql("weather_features_final", primary_key=("date", "city")),
             "TRUNCATE TABLE weather_features_final",
-            """
-            INSERT INTO weather_features_final
-            SELECT * FROM staging.weather_features_prepared
+            *build_feature_alter_statements("weather_features_final"),
+            f"""
+            INSERT INTO weather_features_final ({feature_cols})
+            SELECT {feature_cols} FROM staging.weather_features_prepared
             """,
             """
             CREATE INDEX IF NOT EXISTS idx_weather_features_final_city_date

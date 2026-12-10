@@ -26,6 +26,8 @@ docker compose ps
 - **Airflow UI**: [http://localhost:8081](http://localhost:8081) (`admin` / `admin` by default; DAGs start unpaused)
 - **Metabase UI**: [http://localhost:3000](http://localhost:3000) (`MB_REPORT_TIMEZONE=Asia/Kolkata`, database `weather_pipeline_db`)
 
+> **Metabase Image Tag Note:** `docker-compose.yml` uses `metabase/metabase:v0.50.32`. Run `docker pull metabase/metabase:v0.50.32` before starting the stack and replace the tag in `docker-compose.yml` with a valid Metabase release tag if the pull fails.
+
 ## Requirements-to-Evidence
 
 | Requirement | Evidence |

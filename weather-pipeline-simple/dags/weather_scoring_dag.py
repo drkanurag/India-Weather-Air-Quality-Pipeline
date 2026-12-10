@@ -5,7 +5,10 @@ from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
 from pipeline_utils import (
+    FEATURE_COLUMNS,
     SCORE_COMPONENT_COLUMNS,
+    build_feature_alter_statements,
+    build_feature_create_sql,
     dataframe_records,
     ist_today,
     replace_table,
@@ -67,39 +70,22 @@ def score_latest_rows():
 
 def build_latest_snapshot():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+    extra_cols = (("risk_score", "INTEGER NOT NULL"),)
+    target_cols = ", ".join([*FEATURE_COLUMNS, "risk_score"])
+    select_cols = ", ".join([*(f"f.{col}" for col in FEATURE_COLUMNS), "s.risk_score"])
     run_sql_statements(
         postgres,
         [
-            """
-            CREATE TABLE IF NOT EXISTS weather_dashboard_latest (
-                date DATE NOT NULL,
-                city TEXT PRIMARY KEY,
-                temp_mean DOUBLE PRECISION,
-                temp_max DOUBLE PRECISION,
-                temp_min DOUBLE PRECISION,
-                apparent_temp_max DOUBLE PRECISION,
-                humidity_mean DOUBLE PRECISION,
-                rain_sum_mm DOUBLE PRECISION,
-                wind_max_kmh DOUBLE PRECISION,
-                pm25_mean DOUBLE PRECISION,
-                pm10_mean DOUBLE PRECISION,
-                no2_mean DOUBLE PRECISION,
-                ozone_max DOUBLE PRECISION,
-                aqi_max DOUBLE PRECISION,
-                aqi_category TEXT,
-                pm25_7d_avg DOUBLE PRECISION,
-                pm25_prev_7d_avg DOUBLE PRECISION,
-                pm25_rising_flag INTEGER,
-                heat_level INTEGER,
-                rain_flag INTEGER,
-                humid_flag INTEGER,
-                risk_score INTEGER NOT NULL
-            )
-            """,
+            build_feature_create_sql(
+                "weather_dashboard_latest",
+                primary_key=("city",),
+                extra_columns=extra_cols,
+            ),
             "TRUNCATE TABLE weather_dashboard_latest",
-            """
-            INSERT INTO weather_dashboard_latest
-            SELECT DISTINCT ON (f.city) f.*, s.risk_score
+            *build_feature_alter_statements("weather_dashboard_latest", extra_columns=extra_cols),
+            f"""
+            INSERT INTO weather_dashboard_latest ({target_cols})
+            SELECT DISTINCT ON (f.city) {select_cols}
             FROM weather_features_final AS f
             JOIN city_risk_scores AS s USING (city)
             ORDER BY f.city, f.date DESC
@@ -116,39 +102,23 @@ def build_latest_snapshot():
 
 def build_top_risk_cities():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+    extra_cols = (("risk_score", "INTEGER NOT NULL"),)
+    target_cols = ", ".join([*FEATURE_COLUMNS, "risk_score"])
     run_sql_statements(
         postgres,
         [
-            """
-            CREATE TABLE IF NOT EXISTS weather_dashboard_top_risk_cities (
-                date DATE NOT NULL,
-                city TEXT PRIMARY KEY,
-                temp_mean DOUBLE PRECISION,
-                temp_max DOUBLE PRECISION,
-                temp_min DOUBLE PRECISION,
-                apparent_temp_max DOUBLE PRECISION,
-                humidity_mean DOUBLE PRECISION,
-                rain_sum_mm DOUBLE PRECISION,
-                wind_max_kmh DOUBLE PRECISION,
-                pm25_mean DOUBLE PRECISION,
-                pm10_mean DOUBLE PRECISION,
-                no2_mean DOUBLE PRECISION,
-                ozone_max DOUBLE PRECISION,
-                aqi_max DOUBLE PRECISION,
-                aqi_category TEXT,
-                pm25_7d_avg DOUBLE PRECISION,
-                pm25_prev_7d_avg DOUBLE PRECISION,
-                pm25_rising_flag INTEGER,
-                heat_level INTEGER,
-                rain_flag INTEGER,
-                humid_flag INTEGER,
-                risk_score INTEGER NOT NULL
-            )
-            """,
+            build_feature_create_sql(
+                "weather_dashboard_top_risk_cities",
+                primary_key=("city",),
+                extra_columns=extra_cols,
+            ),
             "TRUNCATE TABLE weather_dashboard_top_risk_cities",
-            """
-            INSERT INTO weather_dashboard_top_risk_cities
-            SELECT * FROM weather_dashboard_latest
+            *build_feature_alter_statements(
+                "weather_dashboard_top_risk_cities", extra_columns=extra_cols
+            ),
+            f"""
+            INSERT INTO weather_dashboard_top_risk_cities ({target_cols})
+            SELECT {target_cols} FROM weather_dashboard_latest
             ORDER BY risk_score DESC, city
             LIMIT 5
             """,

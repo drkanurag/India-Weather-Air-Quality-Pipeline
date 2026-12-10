@@ -174,6 +174,7 @@ GitHub Actions runs the full suite (including `DagBag` validation with `apache-a
 
 - **Open-Meteo API errors or HTTP 429**: `fetch_open_meteo_json` retries 3 times with exponential backoff (30s timeout). If rate-limited (`429`), wait a few minutes and retry the task.
 - **Empty Metabase tables after first start**: Run `weather_master_pipeline_dag` and `weather_live_dag` first, then go to Metabase **Admin → Databases → Weather Pipeline DB → Sync database schema now**.
+- **Metabase image pull fails**: Run `docker pull metabase/metabase:v0.50.32` to verify the image tag; if the pull fails, replace `v0.50.32` in `docker-compose.yml` with a valid Metabase release tag.
 - **Linux / Codespaces permission errors in `logs/` or `data/`**: Ensure `logs/.gitkeep` exists and run `chmod -R 777 logs data` before `docker compose up`.
 
 ## Limitations & Attribution

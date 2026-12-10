@@ -3,13 +3,17 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
 
-DAGS_DIR = Path(__file__).resolve().parents[1] / "dags"
-if str(DAGS_DIR) not in sys.path:
-    sys.path.insert(0, str(DAGS_DIR))
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+DAGS_DIR = PROJECT_DIR / "dags"
+METABASE_DIR = PROJECT_DIR / "metabase"
+for path_dir in (DAGS_DIR, METABASE_DIR):
+    if str(path_dir) not in sys.path:
+        sys.path.insert(0, str(path_dir))
 
 from pipeline_utils import (  # noqa: E402
     AIR_QUALITY_HOURLY_VARS,
@@ -17,13 +21,17 @@ from pipeline_utils import (  # noqa: E402
     DEFAULT_SCORING_CONFIG,
     FEATURE_COLUMNS,
     IST,
+    WEATHER_ENDPOINT,
     WEATHER_HOURLY_VARS,
     build_daily_features,
+    build_feature_create_sql,
     classify_aqi_category,
     dataframe_records,
+    fetch_open_meteo_json,
     parse_open_meteo_response,
     score_city_snapshot,
 )
+from setup_metabase import build_field_filter_tag  # noqa: E402
 
 
 class PipelineUtilsTests(unittest.TestCase):
@@ -229,6 +237,46 @@ class PipelineUtilsTests(unittest.TestCase):
         self.assertIsNone(records[0][1])
         self.assertIsInstance(records[0][2], float)
         self.assertEqual(type(records[0][3]).__name__, "datetime")
+
+    def test_fetch_open_meteo_json_preserves_http_400_reason(self):
+        mock_response = MagicMock()
+        mock_response.status_code = 400
+        mock_response.json.return_value = {
+            "error": True,
+            "reason": "Parameter 'hourly' contains unknown variable",
+        }
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.get.return_value = mock_response
+
+        with patch("pipeline_utils._http_session", return_value=mock_session):
+            with self.assertRaisesRegex(
+                ValueError, "Parameter 'hourly' contains unknown variable"
+            ):
+                fetch_open_meteo_json(WEATHER_ENDPOINT, {"hourly": "invalid_var"})
+
+    def test_build_field_filter_tag_structure(self):
+        city_tag = build_field_filter_tag("city-aqi", "city", "City", 42, "string/=")
+        self.assertEqual(city_tag["type"], "dimension")
+        self.assertEqual(city_tag["widget-type"], "string/=")
+        self.assertEqual(city_tag["dimension"], ["field", 42, None])
+
+        date_tag = build_field_filter_tag("date-aqi", "date_range", "Date range", 99, "date/all-options")
+        self.assertEqual(date_tag["type"], "dimension")
+        self.assertEqual(date_tag["widget-type"], "date/all-options")
+        self.assertEqual(date_tag["dimension"], ["field", 99, None])
+
+    def test_build_feature_create_sql_contains_all_columns_and_pk(self):
+        ddl = build_feature_create_sql("weather_features_final", primary_key=("date", "city"))
+        self.assertIn("CREATE TABLE IF NOT EXISTS weather_features_final", ddl)
+        self.assertIn("PRIMARY KEY (date, city)", ddl)
+
+        col_lines = [
+            line.strip().split()[0]
+            for line in ddl.splitlines()[1:-1]
+            if not line.strip().startswith("PRIMARY KEY")
+        ]
+        self.assertEqual(col_lines, list(FEATURE_COLUMNS))
 
 
 class DagStructureTests(unittest.TestCase):

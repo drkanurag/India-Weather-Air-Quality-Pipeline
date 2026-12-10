@@ -83,29 +83,48 @@ class ScoringConfig:
 
 DEFAULT_SCORING_CONFIG = ScoringConfig()
 
-FEATURE_COLUMNS = (
-    "date",
-    "city",
-    "temp_mean",
-    "temp_max",
-    "temp_min",
-    "apparent_temp_max",
-    "humidity_mean",
-    "rain_sum_mm",
-    "wind_max_kmh",
-    "pm25_mean",
-    "pm10_mean",
-    "no2_mean",
-    "ozone_max",
-    "aqi_max",
-    "aqi_category",
-    "pm25_7d_avg",
-    "pm25_prev_7d_avg",
-    "pm25_rising_flag",
-    "heat_level",
-    "rain_flag",
-    "humid_flag",
+FEATURE_SCHEMA = (
+    ("date", "DATE NOT NULL"),
+    ("city", "TEXT NOT NULL"),
+    ("temp_mean", "DOUBLE PRECISION"),
+    ("temp_max", "DOUBLE PRECISION"),
+    ("temp_min", "DOUBLE PRECISION"),
+    ("apparent_temp_max", "DOUBLE PRECISION"),
+    ("humidity_mean", "DOUBLE PRECISION"),
+    ("rain_sum_mm", "DOUBLE PRECISION"),
+    ("wind_max_kmh", "DOUBLE PRECISION"),
+    ("pm25_mean", "DOUBLE PRECISION"),
+    ("pm10_mean", "DOUBLE PRECISION"),
+    ("no2_mean", "DOUBLE PRECISION"),
+    ("ozone_max", "DOUBLE PRECISION"),
+    ("aqi_max", "DOUBLE PRECISION"),
+    ("aqi_category", "TEXT"),
+    ("pm25_7d_avg", "DOUBLE PRECISION"),
+    ("pm25_prev_7d_avg", "DOUBLE PRECISION"),
+    ("pm25_rising_flag", "INTEGER"),
+    ("heat_level", "INTEGER"),
+    ("rain_flag", "INTEGER"),
+    ("humid_flag", "INTEGER"),
 )
+
+FEATURE_COLUMNS = tuple(name for name, _ in FEATURE_SCHEMA)
+
+
+def build_feature_create_sql(table_name, primary_key=("date", "city"), extra_columns=()):
+    """Generate a CREATE TABLE IF NOT EXISTS statement from FEATURE_SCHEMA."""
+    all_columns = list(FEATURE_SCHEMA) + list(extra_columns)
+    column_defs = ",\n    ".join(f"{name} {col_type}" for name, col_type in all_columns)
+    pk_clause = f"PRIMARY KEY ({', '.join(primary_key)})"
+    return f"CREATE TABLE IF NOT EXISTS {table_name} (\n    {column_defs},\n    {pk_clause}\n);"
+
+
+def build_feature_alter_statements(table_name, extra_columns=()):
+    """Generate ALTER TABLE ... ADD COLUMN IF NOT EXISTS statements for schema evolution."""
+    all_columns = list(FEATURE_SCHEMA) + list(extra_columns)
+    return [
+        f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {name} {col_type};"
+        for name, col_type in all_columns
+    ]
 
 SCORE_COMPONENT_COLUMNS = (
     "aqi_points",
@@ -164,7 +183,16 @@ def fetch_open_meteo_json(endpoint, params, timeout=30):
 
     with _http_session() as session:
         response = session.get(endpoint, params=query, timeout=timeout)
-    response.raise_for_status()
+    if response.status_code >= 400:
+        try:
+            error_payload = response.json()
+        except ValueError:
+            error_payload = None
+        if isinstance(error_payload, dict) and error_payload.get("reason"):
+            raise ValueError(
+                f"Open-Meteo API error ({response.status_code}): {error_payload['reason']}"
+            )
+        response.raise_for_status()
 
     payload = response.json()
     if isinstance(payload, dict):
