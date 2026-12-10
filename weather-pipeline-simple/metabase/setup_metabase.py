@@ -1,4 +1,4 @@
-"""Optional helper: idempotently provision 'India Weather and Air Quality Daily' via the Metabase API."""
+"""Provision 'India Environmental Intelligence Dashboard' idempotently via the Metabase API."""
 import json
 import os
 from pathlib import Path
@@ -6,15 +6,32 @@ import urllib.error
 import urllib.request
 
 
+DASHBOARD_NAME = "India Environmental Intelligence Dashboard"
+
 REQUIRED_FIELDS = (
     ("weather_features_final", "city"),
     ("weather_features_final", "date"),
+    ("weather_features_final", "aqi_category"),
     ("weather_dashboard_latest", "city"),
+    ("weather_dashboard_latest", "risk_category"),
+    ("weather_dashboard_latest", "aqi_category"),
     ("city_risk_scores", "city"),
+    ("city_risk_scores", "risk_category"),
     ("weather_live_readings", "city"),
     ("city_score_history", "city"),
-    ("city_score_history", "run_date"),
+    ("city_score_history", "observation_date"),
+    ("city_score_history", "risk_category"),
+    ("data_quality_reports", "city"),
+    ("data_quality_reports", "report_date"),
 )
+
+RISK_CATEGORY_COLORS = {
+    "Low": "#2E7D32",
+    "Moderate": "#F9A825",
+    "High": "#EF6C00",
+    "Severe": "#C62828",
+    "Insufficient Data": "#78909C",
+}
 
 
 def load_dotenv(env_path):
@@ -90,7 +107,7 @@ def lookup_field_ids(base_url, token, db_id):
         if field_id is None:
             raise RuntimeError(
                 f"Field not found in Metabase metadata for table '{table_name}', column '{col_name}'. "
-                "Ensure the pipeline has run and sync the database schema."
+                "Ensure all pipeline DAGs have run and sync the database schema."
             )
         field_ids[(table_name, col_name)] = field_id
     return field_ids
@@ -108,62 +125,244 @@ def build_field_filter_tag(tag_id, name, display_name, field_id, widget_type):
     }
 
 
+def _city_tag(tag_id, table, field_ids):
+    return build_field_filter_tag(tag_id, "city", "City", field_ids[(table, "city")], "string/=")
+
+
+def _date_tag(tag_id, table, col, field_ids):
+    return build_field_filter_tag(tag_id, "date_range", "Date range", field_ids[(table, col)], "date/all-options")
+
+
+def _risk_cat_tag(tag_id, table, field_ids):
+    return build_field_filter_tag(
+        tag_id, "risk_category", "Environmental risk category", field_ids[(table, "risk_category")], "string/="
+    )
+
+
+def _aqi_cat_tag(tag_id, table, field_ids):
+    return build_field_filter_tag(
+        tag_id, "aqi_category", "AQI category", field_ids[(table, "aqi_category")], "string/="
+    )
+
+
+def dashboard_parameters():
+    return [
+        {"id": "city-param", "name": "City", "slug": "city", "type": "string/="},
+        {"id": "date-param", "name": "Date range", "slug": "date_range", "type": "date/all-options"},
+        {"id": "risk-cat-param", "name": "Environmental risk category", "slug": "risk_category", "type": "string/="},
+        {"id": "aqi-cat-param", "name": "AQI category", "slug": "aqi_category", "type": "string/="},
+    ]
+
+
 def card_definitions(db_id, field_ids):
     return [
+        # --- Row 0: 8 KPI Summary Cards ---
         {
-            "name": "Highest-risk cities",
+            "name": "KPI: Total cities monitored",
+            "display": "scalar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {"query": "SELECT COUNT(DISTINCT city) AS total_cities FROM weather_dashboard_latest;"},
+            },
+            "visualization_settings": {},
+            "pos": {"row": 0, "col": 0, "size_x": 3, "size_y": 3},
+            "parameter_mappings": [],
+        },
+        {
+            "name": "KPI: Avg city max daily AQI (US AQI)",
+            "display": "scalar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT ROUND(AVG(aqi_max)::numeric, 1) AS avg_max_daily_aqi\n"
+                        "FROM weather_dashboard_latest\n"
+                        "WHERE 1=1 [[AND {{city}}]] [[AND {{risk_category}}]] [[AND {{aqi_category}}]];"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("kpi-aqi-city", "weather_dashboard_latest", field_ids),
+                        "risk_category": _risk_cat_tag("kpi-aqi-rcat", "weather_dashboard_latest", field_ids),
+                        "aqi_category": _aqi_cat_tag("kpi-aqi-acat", "weather_dashboard_latest", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {},
+            "pos": {"row": 0, "col": 3, "size_x": 3, "size_y": 3},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "risk-cat-param", "target": ["dimension", ["template-tag", "risk_category"]]},
+                {"parameter_id": "aqi-cat-param", "target": ["dimension", ["template-tag", "aqi_category"]]},
+            ],
+        },
+        {
+            "name": "KPI: Highest environmental risk score",
+            "display": "scalar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {"query": "SELECT MAX(risk_score) AS max_risk_score FROM weather_dashboard_latest WHERE score_status = 'OK';"},
+            },
+            "visualization_settings": {},
+            "pos": {"row": 0, "col": 6, "size_x": 3, "size_y": 3},
+            "parameter_mappings": [],
+        },
+        {
+            "name": "KPI: Highest-risk city",
+            "display": "scalar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT city FROM weather_dashboard_latest\n"
+                        "WHERE score_status = 'OK'\n"
+                        "ORDER BY risk_score DESC, aqi_max DESC NULLS LAST, city\n"
+                        "LIMIT 1;"
+                    )
+                },
+            },
+            "visualization_settings": {},
+            "pos": {"row": 0, "col": 9, "size_x": 3, "size_y": 3},
+            "parameter_mappings": [],
+        },
+        {
+            "name": "KPI: Average daily temperature (°C)",
+            "display": "scalar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT ROUND(AVG(temp_mean)::numeric, 1) AS avg_temp_c\n"
+                        "FROM weather_dashboard_latest\n"
+                        "WHERE 1=1 [[AND {{city}}]];"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("kpi-temp-city", "weather_dashboard_latest", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {"scalar.suffix": " °C"},
+            "pos": {"row": 0, "col": 12, "size_x": 3, "size_y": 3},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]}
+            ],
+        },
+        {
+            "name": "KPI: Data completeness (%)",
+            "display": "scalar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT ROUND(AVG(completeness_pct)::numeric, 1) AS completeness_pct\n"
+                        "FROM data_quality_reports\n"
+                        "WHERE report_date = (SELECT MAX(report_date) FROM data_quality_reports);"
+                    )
+                },
+            },
+            "visualization_settings": {"scalar.suffix": " %"},
+            "pos": {"row": 0, "col": 15, "size_x": 3, "size_y": 3},
+            "parameter_mappings": [],
+        },
+        {
+            "name": "KPI: API ingestion success rate (%)",
+            "display": "scalar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT ROUND(actual_value::numeric, 1) AS api_success_pct\n"
+                        "FROM pipeline_kpi_metrics\n"
+                        "WHERE kpi_name = 'api_ingestion_success_rate_pct'\n"
+                        "ORDER BY run_date DESC LIMIT 1;"
+                    )
+                },
+            },
+            "visualization_settings": {"scalar.suffix": " %"},
+            "pos": {"row": 3, "col": 0, "size_x": 4, "size_y": 3},
+            "parameter_mappings": [],
+        },
+        {
+            "name": "KPI: Latest live refresh (IST)",
+            "display": "scalar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT TO_CHAR(MAX(observed_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI \"IST\"') AS latest_refresh_ist\n"
+                        "FROM weather_live_readings;"
+                    )
+                },
+            },
+            "visualization_settings": {},
+            "pos": {"row": 3, "col": 4, "size_x": 5, "size_y": 3},
+            "parameter_mappings": [],
+        },
+        # --- 12 Core Analytical Visualisations ---
+        {
+            "name": "1. Highest-risk cities",
             "display": "bar",
             "dataset_query": {
                 "type": "native",
                 "database": db_id,
                 "native": {
                     "query": (
-                        "SELECT city, risk_score, aqi_max, aqi_category, apparent_temp_max, rain_sum_mm\n"
+                        "SELECT city, risk_score, aqi_max, risk_category\n"
                         "FROM weather_dashboard_top_risk_cities\n"
-                        "ORDER BY risk_score DESC, city;"
+                        "ORDER BY risk_score DESC, aqi_max DESC NULLS LAST, city;"
                     )
                 },
             },
             "visualization_settings": {
                 "graph.dimensions": ["city"],
                 "graph.metrics": ["risk_score"],
+                "graph.y_axis.title_text": "Risk Score (0-9)",
             },
-            "pos": {"row": 0, "col": 0, "size_x": 8, "size_y": 6},
+            "pos": {"row": 6, "col": 0, "size_x": 9, "size_y": 6},
             "parameter_mappings": [],
         },
         {
-            "name": "Latest snapshot",
+            "name": "2. Latest city-wise snapshot",
             "display": "table",
             "dataset_query": {
                 "type": "native",
                 "database": db_id,
                 "native": {
                     "query": (
-                        "SELECT city, temp_mean, apparent_temp_max, rain_sum_mm,\n"
-                        "       pm25_mean, aqi_max, aqi_category, risk_score\n"
+                        "SELECT city, ROUND(temp_mean::numeric, 1) AS temp_mean_c,\n"
+                        "       ROUND(apparent_temp_max::numeric, 1) AS feels_like_max_c,\n"
+                        "       ROUND(rain_sum_mm::numeric, 1) AS rain_mm,\n"
+                        "       ROUND(pm25_mean::numeric, 1) AS pm25_ug_m3,\n"
+                        "       ROUND(aqi_max::numeric, 0) AS us_aqi_max,\n"
+                        "       aqi_category, risk_score, risk_category,\n"
+                        "       data_completeness_pct, score_confidence\n"
                         "FROM weather_dashboard_latest\n"
-                        "WHERE 1=1 [[AND {{city}}]]\n"
-                        "ORDER BY risk_score DESC, city;"
+                        "WHERE 1=1 [[AND {{city}}]] [[AND {{risk_category}}]] [[AND {{aqi_category}}]]\n"
+                        "ORDER BY risk_score DESC NULLS LAST, city;"
                     ),
                     "template-tags": {
-                        "city": build_field_filter_tag(
-                            "city-latest",
-                            "city",
-                            "City",
-                            field_ids[("weather_dashboard_latest", "city")],
-                            "string/=",
-                        )
+                        "city": _city_tag("snap-city", "weather_dashboard_latest", field_ids),
+                        "risk_category": _risk_cat_tag("snap-rcat", "weather_dashboard_latest", field_ids),
+                        "aqi_category": _aqi_cat_tag("snap-acat", "weather_dashboard_latest", field_ids),
                     },
                 },
             },
             "visualization_settings": {},
-            "pos": {"row": 0, "col": 8, "size_x": 10, "size_y": 6},
+            "pos": {"row": 6, "col": 9, "size_x": 9, "size_y": 6},
             "parameter_mappings": [
-                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]}
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "risk-cat-param", "target": ["dimension", ["template-tag", "risk_category"]]},
+                {"parameter_id": "aqi-cat-param", "target": ["dimension", ["template-tag", "aqi_category"]]},
             ],
         },
         {
-            "name": "AQI trend",
+            "name": "3. Historical AQI trend (US AQI)",
             "display": "line",
             "dataset_query": {
                 "type": "native",
@@ -172,39 +371,30 @@ def card_definitions(db_id, field_ids):
                     "query": (
                         "SELECT date, city, aqi_max\n"
                         "FROM weather_features_final\n"
-                        "WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]]\n"
+                        "WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]] [[AND {{aqi_category}}]]\n"
                         "ORDER BY date, city;"
                     ),
                     "template-tags": {
-                        "city": build_field_filter_tag(
-                            "city-aqi",
-                            "city",
-                            "City",
-                            field_ids[("weather_features_final", "city")],
-                            "string/=",
-                        ),
-                        "date_range": build_field_filter_tag(
-                            "date-aqi",
-                            "date_range",
-                            "Date range",
-                            field_ids[("weather_features_final", "date")],
-                            "date/all-options",
-                        ),
+                        "city": _city_tag("aqi-city", "weather_features_final", field_ids),
+                        "date_range": _date_tag("aqi-date", "weather_features_final", "date", field_ids),
+                        "aqi_category": _aqi_cat_tag("aqi-acat", "weather_features_final", field_ids),
                     },
                 },
             },
             "visualization_settings": {
                 "graph.dimensions": ["date", "city"],
                 "graph.metrics": ["aqi_max"],
+                "graph.y_axis.title_text": "Max US AQI",
             },
-            "pos": {"row": 6, "col": 0, "size_x": 9, "size_y": 7},
+            "pos": {"row": 12, "col": 0, "size_x": 9, "size_y": 6},
             "parameter_mappings": [
                 {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
                 {"parameter_id": "date-param", "target": ["dimension", ["template-tag", "date_range"]]},
+                {"parameter_id": "aqi-cat-param", "target": ["dimension", ["template-tag", "aqi_category"]]},
             ],
         },
         {
-            "name": "Risk score breakdown",
+            "name": "4. Risk score breakdown",
             "display": "bar",
             "dataset_query": {
                 "type": "native",
@@ -214,17 +404,12 @@ def card_definitions(db_id, field_ids):
                         "SELECT city, aqi_points, pm25_trend_points, heat_points,\n"
                         "       rain_points, humidity_points\n"
                         "FROM city_risk_scores\n"
-                        "WHERE 1=1 [[AND {{city}}]]\n"
-                        "ORDER BY risk_score DESC, city;"
+                        "WHERE 1=1 [[AND {{city}}]] [[AND {{risk_category}}]]\n"
+                        "ORDER BY risk_score DESC NULLS LAST, city;"
                     ),
                     "template-tags": {
-                        "city": build_field_filter_tag(
-                            "city-breakdown",
-                            "city",
-                            "City",
-                            field_ids[("city_risk_scores", "city")],
-                            "string/=",
-                        )
+                        "city": _city_tag("brk-city", "city_risk_scores", field_ids),
+                        "risk_category": _risk_cat_tag("brk-rcat", "city_risk_scores", field_ids),
                     },
                 },
             },
@@ -238,14 +423,16 @@ def card_definitions(db_id, field_ids):
                     "rain_points",
                     "humidity_points",
                 ],
+                "graph.y_axis.title_text": "Points (Max 9)",
             },
-            "pos": {"row": 6, "col": 9, "size_x": 9, "size_y": 7},
+            "pos": {"row": 12, "col": 9, "size_x": 9, "size_y": 6},
             "parameter_mappings": [
-                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]}
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "risk-cat-param", "target": ["dimension", ["template-tag", "risk_category"]]},
             ],
         },
         {
-            "name": "Live temperature",
+            "name": "5. Live temperature (°C, last 24h)",
             "display": "line",
             "dataset_query": {
                 "type": "native",
@@ -259,64 +446,321 @@ def card_definitions(db_id, field_ids):
                         "ORDER BY observed_at, city;"
                     ),
                     "template-tags": {
-                        "city": build_field_filter_tag(
-                            "city-live",
-                            "city",
-                            "City",
-                            field_ids[("weather_live_readings", "city")],
-                            "string/=",
-                        )
+                        "city": _city_tag("live-temp-city", "weather_live_readings", field_ids),
                     },
                 },
             },
             "visualization_settings": {
                 "graph.dimensions": ["observed_at", "city"],
                 "graph.metrics": ["temperature_2m"],
+                "graph.y_axis.title_text": "Temperature (°C)",
             },
-            "pos": {"row": 13, "col": 0, "size_x": 9, "size_y": 7},
+            "pos": {"row": 18, "col": 0, "size_x": 9, "size_y": 6},
             "parameter_mappings": [
                 {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]}
             ],
         },
         {
-            "name": "Risk score history",
+            "name": "6. Historical risk score",
             "display": "line",
             "dataset_query": {
                 "type": "native",
                 "database": db_id,
                 "native": {
                     "query": (
-                        "SELECT run_date, city, risk_score\n"
+                        "SELECT observation_date, city, risk_score\n"
                         "FROM city_score_history\n"
-                        "WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]]\n"
-                        "ORDER BY run_date, city;"
+                        "WHERE score_status = 'OK'\n"
+                        "  [[AND {{city}}]] [[AND {{date_range}}]] [[AND {{risk_category}}]]\n"
+                        "ORDER BY observation_date, city;"
                     ),
                     "template-tags": {
-                        "city": build_field_filter_tag(
-                            "city-history",
-                            "city",
-                            "City",
-                            field_ids[("city_score_history", "city")],
-                            "string/=",
-                        ),
-                        "date_range": build_field_filter_tag(
-                            "date-history",
-                            "date_range",
-                            "Date range",
-                            field_ids[("city_score_history", "run_date")],
-                            "date/all-options",
-                        ),
+                        "city": _city_tag("hist-city", "city_score_history", field_ids),
+                        "date_range": _date_tag("hist-date", "city_score_history", "observation_date", field_ids),
+                        "risk_category": _risk_cat_tag("hist-rcat", "city_score_history", field_ids),
                     },
                 },
             },
             "visualization_settings": {
-                "graph.dimensions": ["run_date", "city"],
+                "graph.dimensions": ["observation_date", "city"],
                 "graph.metrics": ["risk_score"],
+                "graph.y_axis.title_text": "Risk Score (0-9)",
             },
-            "pos": {"row": 13, "col": 9, "size_x": 9, "size_y": 7},
+            "pos": {"row": 18, "col": 9, "size_x": 9, "size_y": 6},
             "parameter_mappings": [
                 {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
                 {"parameter_id": "date-param", "target": ["dimension", ["template-tag", "date_range"]]},
+                {"parameter_id": "risk-cat-param", "target": ["dimension", ["template-tag", "risk_category"]]},
+            ],
+        },
+        {
+            "name": "7. Live AQI monitoring (US AQI, last 24h)",
+            "display": "line",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT observed_at, city, us_aqi\n"
+                        "FROM weather_live_readings\n"
+                        "WHERE observed_at >= NOW() - INTERVAL '24 hours'\n"
+                        "  [[AND {{city}}]]\n"
+                        "ORDER BY observed_at, city;"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("live-aqi-city", "weather_live_readings", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {
+                "graph.dimensions": ["observed_at", "city"],
+                "graph.metrics": ["us_aqi"],
+                "graph.y_axis.title_text": "US AQI",
+            },
+            "pos": {"row": 24, "col": 0, "size_x": 9, "size_y": 6},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]}
+            ],
+        },
+        {
+            "name": "8. PM2.5 and PM10 comparison (µg/m³)",
+            "display": "bar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT city, ROUND(pm25_mean::numeric, 1) AS pm25_ug_m3,\n"
+                        "       ROUND(pm10_mean::numeric, 1) AS pm10_ug_m3\n"
+                        "FROM weather_dashboard_latest\n"
+                        "WHERE 1=1 [[AND {{city}}]] [[AND {{risk_category}}]] [[AND {{aqi_category}}]]\n"
+                        "ORDER BY pm25_mean DESC NULLS LAST, city;"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("pm-city", "weather_dashboard_latest", field_ids),
+                        "risk_category": _risk_cat_tag("pm-rcat", "weather_dashboard_latest", field_ids),
+                        "aqi_category": _aqi_cat_tag("pm-acat", "weather_dashboard_latest", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {
+                "graph.dimensions": ["city"],
+                "graph.metrics": ["pm25_ug_m3", "pm10_ug_m3"],
+                "graph.y_axis.title_text": "Concentration (µg/m³)",
+            },
+            "pos": {"row": 24, "col": 9, "size_x": 9, "size_y": 6},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "risk-cat-param", "target": ["dimension", ["template-tag", "risk_category"]]},
+                {"parameter_id": "aqi-cat-param", "target": ["dimension", ["template-tag", "aqi_category"]]},
+            ],
+        },
+        {
+            "name": "9. Temperature vs AQI relationship",
+            "display": "scatter",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT temp_mean, aqi_max, city\n"
+                        "FROM weather_features_final\n"
+                        "WHERE temp_mean IS NOT NULL AND aqi_max IS NOT NULL\n"
+                        "  [[AND {{city}}]] [[AND {{date_range}}]] [[AND {{aqi_category}}]];"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("scat-city", "weather_features_final", field_ids),
+                        "date_range": _date_tag("scat-date", "weather_features_final", "date", field_ids),
+                        "aqi_category": _aqi_cat_tag("scat-acat", "weather_features_final", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {
+                "graph.dimensions": ["temp_mean"],
+                "graph.metrics": ["aqi_max"],
+                "graph.x_axis.title_text": "Mean Temperature (°C)",
+                "graph.y_axis.title_text": "Max US AQI",
+            },
+            "pos": {"row": 30, "col": 0, "size_x": 9, "size_y": 6},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "date-param", "target": ["dimension", ["template-tag", "date_range"]]},
+                {"parameter_id": "aqi-cat-param", "target": ["dimension", ["template-tag", "aqi_category"]]},
+            ],
+        },
+        {
+            "name": "10. City-wise rainfall comparison (mm)",
+            "display": "bar",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT city, ROUND(COALESCE(SUM(rain_sum_mm), 0)::numeric, 1) AS total_rainfall_mm\n"
+                        "FROM weather_features_final\n"
+                        "WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]]\n"
+                        "GROUP BY city\n"
+                        "ORDER BY total_rainfall_mm DESC, city;"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("rain-city", "weather_features_final", field_ids),
+                        "date_range": _date_tag("rain-date", "weather_features_final", "date", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {
+                "graph.dimensions": ["city"],
+                "graph.metrics": ["total_rainfall_mm"],
+                "graph.y_axis.title_text": "Total Rainfall (mm)",
+            },
+            "pos": {"row": 30, "col": 9, "size_x": 9, "size_y": 6},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "date-param", "target": ["dimension", ["template-tag", "date_range"]]},
+            ],
+        },
+        {
+            "name": "11. Environmental risk category distribution",
+            "display": "pie",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT risk_category, COUNT(*) AS city_count\n"
+                        "FROM weather_dashboard_latest\n"
+                        "WHERE 1=1 [[AND {{city}}]] [[AND {{aqi_category}}]]\n"
+                        "GROUP BY risk_category\n"
+                        "ORDER BY city_count DESC;"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("donut-city", "weather_dashboard_latest", field_ids),
+                        "aqi_category": _aqi_cat_tag("donut-acat", "weather_dashboard_latest", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {
+                "pie.dimension": "risk_category",
+                "pie.metric": "city_count",
+                "pie.show_legend": True,
+                "pie.percent_visibility": "inside",
+                "pie.colors": RISK_CATEGORY_COLORS,
+            },
+            "pos": {"row": 36, "col": 0, "size_x": 8, "size_y": 6},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "aqi-cat-param", "target": ["dimension", ["template-tag", "aqi_category"]]},
+            ],
+        },
+        {
+            "name": "12. City-wise weekly pollution intensity (pivot)",
+            "display": "pivot",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT city, TO_CHAR(date, 'IYYY-\"W\"IW') AS iso_week,\n"
+                        "       ROUND(AVG(aqi_max)::numeric, 1) AS avg_max_us_aqi\n"
+                        "FROM weather_features_final\n"
+                        "WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]] [[AND {{aqi_category}}]]\n"
+                        "GROUP BY city, iso_week\n"
+                        "ORDER BY city, iso_week;"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("piv-city", "weather_features_final", field_ids),
+                        "date_range": _date_tag("piv-date", "weather_features_final", "date", field_ids),
+                        "aqi_category": _aqi_cat_tag("piv-acat", "weather_features_final", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {
+                "pivot_table.column_split": {
+                    "rows": ["city"],
+                    "columns": ["iso_week"],
+                    "values": ["avg_max_us_aqi"],
+                }
+            },
+            "pos": {"row": 36, "col": 8, "size_x": 10, "size_y": 6},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "date-param", "target": ["dimension", ["template-tag", "date_range"]]},
+                {"parameter_id": "aqi-cat-param", "target": ["dimension", ["template-tag", "aqi_category"]]},
+            ],
+        },
+        # --- Data Quality & Pipeline Performance Section ---
+        {
+            "name": "DQ: Data quality report by city & dataset",
+            "display": "table",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT report_date, dataset_name, city, completeness_pct,\n"
+                        "       missing_values_count, duplicate_records_count,\n"
+                        "       out_of_range_count, quality_status, notes\n"
+                        "FROM data_quality_reports\n"
+                        "WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]]\n"
+                        "ORDER BY report_date DESC, dataset_name, city;"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("dq-city", "data_quality_reports", field_ids),
+                        "date_range": _date_tag("dq-date", "data_quality_reports", "report_date", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {},
+            "pos": {"row": 42, "col": 0, "size_x": 10, "size_y": 6},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]},
+                {"parameter_id": "date-param", "target": ["dimension", ["template-tag", "date_range"]]},
+            ],
+        },
+        {
+            "name": "DQ: Pipeline KPI scorecard (actual vs target)",
+            "display": "table",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT run_date, kpi_name, actual_value, target_value, unit, kpi_status, source_table\n"
+                        "FROM pipeline_kpi_metrics\n"
+                        "WHERE run_date = (SELECT MAX(run_date) FROM pipeline_kpi_metrics)\n"
+                        "ORDER BY kpi_name;"
+                    )
+                },
+            },
+            "visualization_settings": {},
+            "pos": {"row": 42, "col": 10, "size_x": 8, "size_y": 6},
+            "parameter_mappings": [],
+        },
+        {
+            "name": "DQ: Live timestamp sync & freshness",
+            "display": "table",
+            "dataset_query": {
+                "type": "native",
+                "database": db_id,
+                "native": {
+                    "query": (
+                        "SELECT DISTINCT ON (city) city,\n"
+                        "       weather_observed_at AT TIME ZONE 'Asia/Kolkata' AS weather_ist,\n"
+                        "       air_quality_observed_at AT TIME ZONE 'Asia/Kolkata' AS aq_ist,\n"
+                        "       timestamp_diff_minutes, sync_status, is_stale_or_mismatched\n"
+                        "FROM weather_live_readings\n"
+                        "WHERE 1=1 [[AND {{city}}]]\n"
+                        "ORDER BY city, observed_at DESC;"
+                    ),
+                    "template-tags": {
+                        "city": _city_tag("sync-city", "weather_live_readings", field_ids),
+                    },
+                },
+            },
+            "visualization_settings": {},
+            "pos": {"row": 48, "col": 0, "size_x": 18, "size_y": 5},
+            "parameter_mappings": [
+                {"parameter_id": "city-param", "target": ["dimension", ["template-tag", "city"]]}
             ],
         },
     ]
@@ -345,14 +789,14 @@ def main():
     project_dir = Path(__file__).resolve().parents[1]
     load_dotenv(project_dir / ".env")
 
-    base_url = os.environ.get("METABASE_URL", "http://localhost:3000")
+    base_url = os.environ.get("METABASE_URL", "http://127.0.0.1:3000")
     email = os.environ.get("METABASE_EMAIL")
     password = os.environ.get("METABASE_PASSWORD")
     if not email or not password:
         raise SystemExit("Set METABASE_EMAIL and METABASE_PASSWORD before running this script.")
 
-    pg_user = os.environ.get("POSTGRES_USER", "airflow")
-    pg_password = os.environ.get("POSTGRES_PASSWORD", "airflow")
+    pg_user = os.environ.get("METABASE_ANALYTICS_USER") or os.environ.get("POSTGRES_USER", "airflow")
+    pg_password = os.environ.get("METABASE_ANALYTICS_PASSWORD") or os.environ.get("POSTGRES_PASSWORD", "")
 
     session = api_request(
         base_url,
@@ -369,13 +813,10 @@ def main():
 
     dashboards = api_request(base_url, "GET", "/api/dashboard", token=token)
     existing_dash = next(
-        (d for d in dashboards if d.get("name") == "India Weather and Air Quality Daily"),
+        (d for d in dashboards if d.get("name") == DASHBOARD_NAME),
         None,
     )
-    dashboard_params = [
-        {"id": "city-param", "name": "City", "slug": "city", "type": "string/="},
-        {"id": "date-param", "name": "Date range", "slug": "date_range", "type": "date/all-options"},
-    ]
+    params = dashboard_parameters()
     if existing_dash:
         dash_id = existing_dash["id"]
         dash_action = "Updated"
@@ -385,9 +826,9 @@ def main():
             "POST",
             "/api/dashboard",
             payload={
-                "name": "India Weather and Air Quality Daily",
-                "description": "Daily batch and 15-minute live weather & AQI analytics for 8 Indian cities",
-                "parameters": dashboard_params,
+                "name": DASHBOARD_NAME,
+                "description": "India Weather and Air Quality Intelligence Pipeline — KPIs, 12 analytical charts, and Data Quality monitoring",
+                "parameters": params,
             },
             token=token,
         )
@@ -418,10 +859,10 @@ def main():
         base_url,
         "PUT",
         f"/api/dashboard/{dash_id}",
-        payload={"parameters": dashboard_params, "dashcards": dashcards},
+        payload={"name": DASHBOARD_NAME, "parameters": params, "dashcards": dashcards, "auto_apply_filters": True},
         token=token,
     )
-    print(f"{dash_action} Metabase dashboard 'India Weather and Air Quality Daily' at {base_url}/dashboard/{dash_id}")
+    print(f"{dash_action} Metabase dashboard '{DASHBOARD_NAME}' at {base_url}/dashboard/{dash_id}")
 
 
 if __name__ == "__main__":
