@@ -1,6 +1,6 @@
 x-airflow-common: &airflow-common
   build: .
-  image: banking-airflow-simple:2.9.2
+  image: weather-airflow-simple:2.9.2
   environment: &airflow-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/airflow
@@ -8,8 +8,8 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'False'
-    # Connection used by every DAG (PostgresHook conn id: stock_pipeline_postgres)
-    AIRFLOW_CONN_STOCK_PIPELINE_POSTGRES: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/stock_pipeline_db
+    # Connection used by every DAG (PostgresHook conn id: weather_pipeline_postgres)
+    AIRFLOW_CONN_WEATHER_PIPELINE_POSTGRES: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/weather_pipeline_db
   volumes:
     - ./dags:/opt/airflow/dags
     - ./logs:/opt/airflow/logs
@@ -34,8 +34,9 @@ services:
       - ./initdb:/docker-entrypoint-initdb.d:ro
     ports: ["5433:5432"]
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
       interval: 10s
+      timeout: 5s
       retries: 5
     networks: [pipeline-net]
     restart: unless-stopped
@@ -48,8 +49,10 @@ services:
       - -c
       - |
         airflow db migrate &&
-        airflow users create --username admin --password "${AIRFLOW_ADMIN_PASSWORD}" \
-          --firstname Admin --lastname User --role Admin --email admin@example.com || true
+        if ! airflow users list 2>/dev/null | grep -qw "admin"; then
+          airflow users create --username admin --password "${AIRFLOW_ADMIN_PASSWORD}" \
+            --firstname Admin --lastname User --role Admin --email admin@example.com
+        fi
     user: "50000:0"
 
   airflow-webserver:
@@ -57,17 +60,31 @@ services:
     container_name: airflow-webserver
     command: webserver
     ports: ["8081:8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail -s http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     depends_on:
+      postgres:
+        condition: service_healthy
       airflow-init:
         condition: service_completed_successfully
+    restart: unless-stopped
 
   airflow-scheduler:
     <<: *airflow-common
     container_name: airflow-scheduler
     command: scheduler
     depends_on:
+      postgres:
+        condition: service_healthy
       airflow-init:
         condition: service_completed_successfully
+      airflow-webserver:
+        condition: service_healthy
+    restart: unless-stopped
 
   metabase:
     image: metabase/metabase:v0.50.32
@@ -81,6 +98,12 @@ services:
       MB_DB_PASS: ${POSTGRES_PASSWORD}
       MB_DB_HOST: postgres
       MB_REPORT_TIMEZONE: Asia/Kolkata
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail -s http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
     depends_on:
       postgres:
         condition: service_healthy
