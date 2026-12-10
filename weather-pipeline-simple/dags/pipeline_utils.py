@@ -24,6 +24,12 @@ IST = timezone(timedelta(hours=5, minutes=30))
 WEATHER_ENDPOINT = "https://api.open-meteo.com/v1/forecast"
 AIR_QUALITY_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
+# Verified against live Open-Meteo APIs: /v1/forecast supports past_days 0..93 (rejects >=94 with HTTP 400);
+# 92 days (~3 months) is Open-Meteo's documented multi-endpoint safe single-call bound.
+DEFAULT_HISTORICAL_LOOKBACK_DAYS = 90
+OPEN_METEO_FORECAST_MAX_PAST_DAYS = 92
+OPEN_METEO_MIN_LOOKBACK_DAYS = 14
+
 WEATHER_HOURLY_VARS = (
     "temperature_2m",
     "relative_humidity_2m",
@@ -133,6 +139,18 @@ def load_cities(config_path=None):
 CITIES = load_cities()
 
 
+def get_historical_lookback_days(default=DEFAULT_HISTORICAL_LOOKBACK_DAYS):
+    """Return validated configurable historical lookback days (PIPELINE_HISTORICAL_DAYS, default 90)."""
+    raw = os.environ.get("PIPELINE_HISTORICAL_DAYS", "").strip()
+    days = int(raw) if raw else int(default)
+    if days < OPEN_METEO_MIN_LOOKBACK_DAYS or days > OPEN_METEO_FORECAST_MAX_PAST_DAYS:
+        raise ValueError(
+            f"PIPELINE_HISTORICAL_DAYS must be between {OPEN_METEO_MIN_LOOKBACK_DAYS} and "
+            f"{OPEN_METEO_FORECAST_MAX_PAST_DAYS} (Open-Meteo forecast past_days limit); got {days}."
+        )
+    return days
+
+
 @dataclass(frozen=True)
 class ScoringConfig:
     """Point weights and thresholds for the 0-9 daily city environmental risk score."""
@@ -161,7 +179,7 @@ class ScoringConfig:
 class DQConfig:
     """Thresholds for hourly completeness, scoring eligibility, and live timestamp sync."""
 
-    expected_days: int = 60
+    expected_days: int = DEFAULT_HISTORICAL_LOOKBACK_DAYS
     expected_hours_per_day: int = 24
     min_completeness_for_score: float = 75.0
     high_confidence_completeness: float = 95.0
@@ -377,6 +395,10 @@ def fetch_open_meteo_with_metrics(
             "mode": mode,
             "endpoint": endpoint,
             "http_status": http_status,
+            "http_success": True,
+            "parse_success": None,
+            "validation_success": None,
+            "db_ingestion_success": None,
             "success": True,
             "duration_ms": duration_ms,
             "records_fetched": len(payload),
@@ -401,6 +423,10 @@ def fetch_open_meteo_with_metrics(
             "mode": mode,
             "endpoint": endpoint,
             "http_status": http_status,
+            "http_success": False,
+            "parse_success": False,
+            "validation_success": False,
+            "db_ingestion_success": False,
             "success": False,
             "duration_ms": duration_ms,
             "records_fetched": 0,
@@ -418,6 +444,34 @@ def fetch_open_meteo_with_metrics(
         raise
 
 
+def finalize_api_metric(
+    metric,
+    parse_success=None,
+    validation_success=None,
+    db_ingestion_success=None,
+    error_reason=None,
+):
+    """Update stage-level ingestion telemetry flags and compute overall end-to-end success."""
+    updated = dict(metric)
+    if parse_success is not None:
+        updated["parse_success"] = bool(parse_success)
+    if validation_success is not None:
+        updated["validation_success"] = bool(validation_success)
+    if db_ingestion_success is not None:
+        updated["db_ingestion_success"] = bool(db_ingestion_success)
+    if error_reason:
+        updated["error_reason"] = str(error_reason)
+
+    stage_flags = [
+        updated.get("http_success"),
+        updated.get("parse_success"),
+        updated.get("validation_success"),
+        updated.get("db_ingestion_success"),
+    ]
+    updated["success"] = bool(updated.get("http_success")) and all(flag is not False for flag in stage_flags)
+    return updated
+
+
 def fetch_open_meteo_json(endpoint, params, timeout=30, cities=None):
     """Fetch multi-city JSON from Open-Meteo and validate status, error flag, and length."""
     payload, _ = fetch_open_meteo_with_metrics(
@@ -429,16 +483,38 @@ def fetch_open_meteo_json(endpoint, params, timeout=30, cities=None):
     return payload
 
 
+def _to_nullable_bool(val):
+    if pd.isna(val):
+        return None
+    return bool(val)
+
+
 def record_api_metrics(postgres_hook, metrics):
-    """Persist one or more API telemetry records into pipeline_api_metrics."""
+    """Persist one or more API & pipeline-stage telemetry records into pipeline_api_metrics."""
     if not metrics:
         return
     frame = pd.DataFrame(metrics)
     frame["recorded_at"] = pd.to_datetime(frame["recorded_at"], utc=True)
     frame["http_status"] = pd.to_numeric(frame["http_status"], errors="coerce").astype("Int64")
+    for stage_col in ("http_success", "parse_success", "validation_success", "db_ingestion_success"):
+        if stage_col not in frame.columns:
+            frame[stage_col] = frame["success"] if stage_col == "http_success" else None
+        frame[stage_col] = frame[stage_col].map(_to_nullable_bool).astype("object")
     frame["success"] = frame["success"].astype(bool)
-    frame["duration_ms"] = pd.to_numeric(frame["duration_ms"], errors="coerce")
-    frame["records_fetched"] = pd.to_numeric(frame["records_fetched"], errors="coerce").fillna(0).astype(int)
+    frame["duration_ms"] = pd.to_numeric(
+        frame["duration_ms"] if "duration_ms" in frame.columns else pd.Series([np.nan] * len(frame)),
+        errors="coerce",
+    )
+    frame["records_fetched"] = (
+        pd.to_numeric(
+            frame["records_fetched"] if "records_fetched" in frame.columns else pd.Series([0] * len(frame)),
+            errors="coerce",
+        )
+        .fillna(0)
+        .astype(int)
+    )
+    if "error_reason" not in frame.columns:
+        frame["error_reason"] = None
     if "duplicates_detected" not in frame.columns:
         frame["duplicates_detected"] = 0
     frame["duplicates_detected"] = pd.to_numeric(frame["duplicates_detected"], errors="coerce").fillna(0).astype(int)
@@ -451,6 +527,10 @@ def record_api_metrics(postgres_hook, metrics):
         "mode",
         "endpoint",
         "http_status",
+        "http_success",
+        "parse_success",
+        "validation_success",
+        "db_ingestion_success",
         "success",
         "duration_ms",
         "records_fetched",
@@ -468,6 +548,10 @@ def record_api_metrics(postgres_hook, metrics):
             mode TEXT NOT NULL,
             endpoint TEXT NOT NULL,
             http_status INTEGER,
+            http_success BOOLEAN,
+            parse_success BOOLEAN,
+            validation_success BOOLEAN,
+            db_ingestion_success BOOLEAN,
             success BOOLEAN NOT NULL,
             duration_ms DOUBLE PRECISION,
             records_fetched INTEGER NOT NULL,
@@ -476,6 +560,10 @@ def record_api_metrics(postgres_hook, metrics):
             PRIMARY KEY (recorded_at, dag_id, task_id, dataset_name)
         );
         ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS duplicates_detected INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS http_success BOOLEAN;
+        ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS parse_success BOOLEAN;
+        ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS validation_success BOOLEAN;
+        ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS db_ingestion_success BOOLEAN;
         CREATE INDEX IF NOT EXISTS idx_pipeline_api_metrics_time
             ON pipeline_api_metrics (recorded_at DESC, dataset_name);
         """,
@@ -484,6 +572,10 @@ def record_api_metrics(postgres_hook, metrics):
         VALUES %s
         ON CONFLICT (recorded_at, dag_id, task_id, dataset_name) DO UPDATE SET
             http_status = EXCLUDED.http_status,
+            http_success = EXCLUDED.http_success,
+            parse_success = COALESCE(EXCLUDED.parse_success, pipeline_api_metrics.parse_success),
+            validation_success = COALESCE(EXCLUDED.validation_success, pipeline_api_metrics.validation_success),
+            db_ingestion_success = COALESCE(EXCLUDED.db_ingestion_success, pipeline_api_metrics.db_ingestion_success),
             success = EXCLUDED.success,
             duration_ms = EXCLUDED.duration_ms,
             records_fetched = EXCLUDED.records_fetched,
@@ -491,6 +583,68 @@ def record_api_metrics(postgres_hook, metrics):
             error_reason = EXCLUDED.error_reason
         """,
         dataframe_records(frame[cols]),
+    )
+
+
+def record_pipeline_execution_report(
+    postgres_hook,
+    dag_id,
+    task_id,
+    execution_status,
+    records_processed=0,
+    failure_reason=None,
+    details=None,
+):
+    """Record persistent pipeline execution status and failure diagnostics into PostgreSQL."""
+    executed_at = ist_now()
+    row = pd.DataFrame(
+        [
+            {
+                "executed_at": executed_at,
+                "dag_id": str(dag_id),
+                "task_id": str(task_id),
+                "execution_status": str(execution_status),
+                "records_processed": int(records_processed or 0),
+                "failure_reason": str(failure_reason) if failure_reason else None,
+                "details": str(details) if details else None,
+            }
+        ]
+    )
+    cols = [
+        "executed_at",
+        "dag_id",
+        "task_id",
+        "execution_status",
+        "records_processed",
+        "failure_reason",
+        "details",
+    ]
+    upsert_table(
+        postgres_hook,
+        """
+        CREATE TABLE IF NOT EXISTS pipeline_execution_reports (
+            executed_at TIMESTAMPTZ NOT NULL,
+            dag_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            execution_status TEXT NOT NULL,
+            records_processed INTEGER NOT NULL DEFAULT 0,
+            failure_reason TEXT,
+            details TEXT,
+            PRIMARY KEY (executed_at, dag_id, task_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_pipeline_execution_reports_time
+            ON pipeline_execution_reports (executed_at DESC, dag_id);
+        """,
+        f"""
+        INSERT INTO pipeline_execution_reports ({', '.join(cols)})
+        VALUES %s
+        ON CONFLICT (executed_at, dag_id, task_id) DO UPDATE SET
+            execution_status = EXCLUDED.execution_status,
+            records_processed = EXCLUDED.records_processed,
+            failure_reason = EXCLUDED.failure_reason,
+            details = EXCLUDED.details
+        """,
+        dataframe_records(row[cols]),
     )
 
 
@@ -693,7 +847,11 @@ def validate_hourly_dataset(
     ref_today = today_ist if today_ist is not None else ref_now.date()
     report_date = ref_today
 
-    n_days = int(expected_days if expected_days is not None else config.expected_days)
+    n_days = int(
+        expected_days
+        if expected_days is not None
+        else (get_historical_lookback_days() if config == DEFAULT_DQ_CONFIG else config.expected_days)
+    )
     expected_calendar_dates = {
         ref_today - timedelta(days=offset) for offset in range(1, n_days + 1)
     }
@@ -1429,7 +1587,8 @@ def ensure_city_score_history_schema(postgres_hook):
         ):
             cursor.execute(ddl)
 
-        # Backfill migrated legacy rows accurately from existing risk_score without fabricating completeness.
+        # Repair both unmigrated rows AND previously-migrated rows that received buggy default
+        # risk_category='Moderate', data_completeness_pct=100.0, or score_confidence='Medium'.
         cursor.execute(
             """
             UPDATE city_score_history
@@ -1440,19 +1599,43 @@ def ensure_city_score_history_schema(postgres_hook):
                     WHEN risk_score <= 6 THEN 'High'
                     ELSE 'Severe'
                 END,
-                score_status = COALESCE(
-                    score_status,
-                    CASE WHEN risk_score IS NULL THEN 'INSUFFICIENT_DATA' ELSE 'LEGACY_MIGRATED' END
-                ),
-                score_confidence = COALESCE(score_confidence, 'Unknown'),
-                contributing_factors = COALESCE(
-                    contributing_factors,
-                    'Migrated legacy row (completeness not recorded in prior schema)'
-                )
-            WHERE risk_category IS NULL
+                score_status = CASE
+                    WHEN risk_score IS NULL THEN 'INSUFFICIENT_DATA'
+                    ELSE 'LEGACY_MIGRATED'
+                END,
+                score_confidence = 'Unknown',
+                data_completeness_pct = NULL,
+                contributing_factors = 'Migrated legacy row (completeness not recorded in prior schema)'
+            WHERE contributing_factors IN (
+                      'Migrated historical score',
+                      'Migrated legacy row (completeness not recorded in prior schema)'
+                  )
+               OR score_status IN ('LEGACY_MIGRATED')
+               OR risk_category IS NULL
                OR score_status IS NULL
                OR score_confidence IS NULL
                OR contributing_factors IS NULL;
+            """
+        )
+        cursor.execute(
+            """
+            UPDATE city_score_history
+            SET risk_category = CASE
+                    WHEN risk_score IS NULL THEN 'Insufficient Data'
+                    WHEN risk_score <= 2 THEN 'Low'
+                    WHEN risk_score <= 4 THEN 'Moderate'
+                    WHEN risk_score <= 6 THEN 'High'
+                    ELSE 'Severe'
+                END
+            WHERE risk_category IS DISTINCT FROM (
+                CASE
+                    WHEN risk_score IS NULL THEN 'Insufficient Data'
+                    WHEN risk_score <= 2 THEN 'Low'
+                    WHEN risk_score <= 4 THEN 'Moderate'
+                    WHEN risk_score <= 6 THEN 'High'
+                    ELSE 'Severe'
+                END
+            );
             """
         )
 
@@ -1511,14 +1694,14 @@ def ensure_readonly_analytics_role(postgres_hook):
     connection = postgres_hook.get_conn()
     cursor = connection.cursor()
     try:
-        cursor.execute("SELECT current_user;")
-        owner = cursor.fetchone()[0]
+        cursor.execute("SELECT current_user, current_database();")
+        owner, db_name = cursor.fetchone()
         cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (ro_user,))
         if cursor.fetchone() is None:
             cursor.execute(f'CREATE ROLE "{ro_user}" LOGIN PASSWORD %s;', (ro_pass,))
         else:
             cursor.execute(f'ALTER ROLE "{ro_user}" WITH LOGIN PASSWORD %s;', (ro_pass,))
-        cursor.execute(f'GRANT CONNECT ON DATABASE weather_pipeline_db TO "{ro_user}";')
+        cursor.execute(f'GRANT CONNECT ON DATABASE "{db_name}" TO "{ro_user}";')
         cursor.execute(f'GRANT USAGE ON SCHEMA public TO "{ro_user}";')
         cursor.execute(f'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{ro_user}";')
         cursor.execute(
@@ -1544,15 +1727,30 @@ def compute_kpis_from_frames(
     run_date=None,
     cities=None,
     db_duplicate_count=None,
+    historical_days=None,
+    now_ist=None,
+    dq_config=DEFAULT_DQ_CONFIG,
 ):
     """Compute measurable business & technical KPIs from actual pipeline results without fabricating defaults."""
     ref_date = run_date if run_date is not None else ist_today()
+    ref_now = now_ist if now_ist is not None else ist_now()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=IST)
+
+    lookback_days = int(
+        historical_days if historical_days is not None else get_historical_lookback_days()
+    )
     city_list = tuple(cities) if cities is not None else load_cities()
     expected_city_names = [c["name"] for c in city_list]
     expected_city_count = len(expected_city_names)
 
     if api_metrics_df is not None and not api_metrics_df.empty:
-        api_success_pct = round(float(api_metrics_df["success"].astype(bool).mean() * 100.0), 2)
+        stage_series = api_metrics_df["success"].astype(bool).copy()
+        for col in ("http_success", "parse_success", "validation_success", "db_ingestion_success"):
+            if col in api_metrics_df.columns:
+                # NULL means the stage was not applicable; explicit False means stage failed.
+                stage_series = stage_series & (api_metrics_df[col] != False)  # noqa: E712
+        api_success_pct = round(float(stage_series.mean() * 100.0), 2)
     else:
         api_success_pct = np.nan
 
@@ -1560,23 +1758,21 @@ def compute_kpis_from_frames(
         hourly_completeness = round(
             float(pd.to_numeric(dq_reports_df["completeness_pct"], errors="coerce").mean()), 2
         )
-        dq_dups = int(
+        dq_db_dups = int(
             pd.to_numeric(dq_reports_df["duplicate_records_count"], errors="coerce").fillna(0).sum()
         )
-        if "ingestion_duplicates_detected" in dq_reports_df.columns:
-            dq_dups += int(
-                pd.to_numeric(dq_reports_df["ingestion_duplicates_detected"], errors="coerce")
-                .fillna(0)
-                .sum()
-            )
     else:
         hourly_completeness = np.nan
-        dq_dups = None
+        dq_db_dups = None
 
-    if db_duplicate_count is None and dq_dups is None:
-        duplicate_records = np.nan
+    # Keep DB duplicate count strictly separate from source/ingestion duplicates so we never double-count
+    # or conflate cleaned API payload duplicates with PostgreSQL duplicate records.
+    if db_duplicate_count is not None:
+        duplicate_records = float(db_duplicate_count)
+    elif dq_db_dups is not None:
+        duplicate_records = float(dq_db_dups)
     else:
-        duplicate_records = float((db_duplicate_count or 0) + (dq_dups or 0))
+        duplicate_records = np.nan
 
     if scores_df is not None and not scores_df.empty:
         cities_monitored = int(scores_df["city"].nunique())
@@ -1593,11 +1789,20 @@ def compute_kpis_from_frames(
         daily_score_coverage = np.nan
 
     if features_df is not None and not features_df.empty and expected_city_count > 0:
-        city_day_counts = features_df.groupby("city")["date"].nunique().to_dict()
+        f_df = features_df.copy()
+        f_dates = pd.to_datetime(f_df["date"], errors="coerce").dt.date
+        window_start = ref_date - timedelta(days=lookback_days)
+        window_end = ref_date - timedelta(days=1)
+        valid_mask = f_dates.notna() & (f_dates >= window_start) & (f_dates <= window_end)
+        if "data_completeness_pct" in f_df.columns:
+            comp_vals = pd.to_numeric(f_df["data_completeness_pct"], errors="coerce")
+            valid_mask = valid_mask & comp_vals.notna() & (comp_vals >= dq_config.min_completeness_for_score)
+        valid_features = f_df.loc[valid_mask].assign(_d=f_dates.loc[valid_mask])
+        city_day_counts = valid_features.groupby("city")["_d"].nunique().to_dict()
         per_city_days = [int(city_day_counts.get(city_name, 0)) for city_name in expected_city_names]
-        historical_days = float(min(per_city_days))
+        historical_days_actual = float(min(per_city_days))
     else:
-        historical_days = np.nan
+        historical_days_actual = np.nan
 
     # Compute live polling interval from actual API execution timestamps (recorded_at) for weather_live_dag.
     live_polling_interval = np.nan
@@ -1618,10 +1823,13 @@ def compute_kpis_from_frames(
                 live_polling_interval = round(float(diffs.median()), 2)
 
     if live_df is not None and not live_df.empty and "is_stale_or_mismatched" in live_df.columns:
-        latest_live = live_df.sort_values("observed_at").groupby("city", as_index=False).last()
-        live_sync_health_pct = round(
-            float((~latest_live["is_stale_or_mismatched"].astype(bool)).mean() * 100.0), 2
-        )
+        live_copy = live_df.copy()
+        live_copy["_obs_ts"] = pd.to_datetime(live_copy["observed_at"], utc=True, errors="coerce")
+        latest_live = live_copy.sort_values("_obs_ts").groupby("city", as_index=False).last()
+        age_minutes = (pd.Timestamp(ref_now).tz_convert("UTC") - latest_live["_obs_ts"]).dt.total_seconds() / 60.0
+        dynamically_stale = age_minutes.isna() | (age_minutes > float(dq_config.live_stale_minutes))
+        is_healthy = (~latest_live["is_stale_or_mismatched"].astype(bool)) & (~dynamically_stale)
+        live_sync_health_pct = round(float(is_healthy.mean() * 100.0), 2)
     else:
         live_sync_health_pct = np.nan
 
@@ -1632,7 +1840,7 @@ def compute_kpis_from_frames(
             99.0,
             "%",
             "pipeline_api_metrics",
-            "SUM(CASE WHEN success THEN 1 ELSE 0 END) / COUNT(*) * 100",
+            "End-to-end stage success (HTTP, parse, validation, and DB ingestion) / COUNT(*) * 100",
             "NO_DATA" if pd.isna(api_success_pct) else ("MET" if api_success_pct >= 99.0 else "BELOW_TARGET"),
         ),
         (
@@ -1641,7 +1849,7 @@ def compute_kpis_from_frames(
             95.0,
             "%",
             "data_quality_reports",
-            "AVG(completeness_pct) against expected 60-day x 24h calendar",
+            f"AVG(completeness_pct) against expected {lookback_days}-day x 24h calendar",
             "NO_DATA" if pd.isna(hourly_completeness) else ("MET" if hourly_completeness >= 95.0 else "BELOW_TARGET"),
         ),
         (
@@ -1668,7 +1876,7 @@ def compute_kpis_from_frames(
             95.0,
             "%",
             "weather_live_readings",
-            "Percentage of cities with latest live reading neither stale nor mismatched",
+            "Percentage of cities with latest live reading dynamically fresh (<=90m) and synchronized",
             "NO_DATA" if pd.isna(live_sync_health_pct) else ("MET" if live_sync_health_pct >= 95.0 else "BELOW_TARGET"),
         ),
         (
@@ -1676,8 +1884,8 @@ def compute_kpis_from_frames(
             duplicate_records,
             0.0,
             "count",
-            "data_quality_reports",
-            "Direct DB duplicate key checks + raw ingestion duplicates detected before deduplication",
+            "city_score_history + core tables",
+            "Direct PostgreSQL duplicate-key count (separated from source API payload duplicates)",
             "NO_DATA" if pd.isna(duplicate_records) else ("MET" if duplicate_records == 0 else "BELOW_TARGET"),
         ),
         (
@@ -1691,12 +1899,12 @@ def compute_kpis_from_frames(
         ),
         (
             "historical_data_coverage_days",
-            historical_days,
-            60.0,
+            historical_days_actual,
+            float(lookback_days),
             "days",
             "weather_features_final",
-            "MIN(COUNT(DISTINCT date)) across all configured cities",
-            "NO_DATA" if pd.isna(historical_days) else ("MET" if historical_days >= 60 else "BELOW_TARGET"),
+            f"MIN(COUNT(DISTINCT date)) of valid complete days (>=75% completeness) within {lookback_days}-day window across all {expected_city_count} cities",
+            "NO_DATA" if pd.isna(historical_days_actual) else ("MET" if historical_days_actual >= lookback_days else "BELOW_TARGET"),
         ),
     ]
 

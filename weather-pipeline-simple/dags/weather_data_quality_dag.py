@@ -11,7 +11,9 @@ from pipeline_utils import (
     WEATHER_HOURLY_VARS,
     dataframe_records,
     ist_today,
+    record_pipeline_execution_report,
     replace_table,
+    run_sql_statements,
     save_dataframe,
     send_pipeline_alert,
     upsert_table,
@@ -147,15 +149,50 @@ def evaluate_api_and_build_report(**context):
     combined["report_date"] = pd.to_datetime(combined["report_date"]).dt.date
 
     try:
+        for ds_name, ds_ok in (
+            ("weather_hourly", weather_summary["quality_status"] != "CRITICAL_FAIL"),
+            ("air_quality_hourly", aq_summary["quality_status"] != "CRITICAL_FAIL"),
+        ):
+            run_sql_statements(
+                postgres,
+                [
+                    f"""
+                    UPDATE pipeline_api_metrics
+                    SET validation_success = {'TRUE' if ds_ok else 'FALSE'},
+                        success = COALESCE(http_success, TRUE)
+                                  AND COALESCE(parse_success, TRUE)
+                                  AND {'TRUE' if ds_ok else 'FALSE'}
+                                  AND COALESCE(db_ingestion_success, TRUE)
+                    WHERE (recorded_at, dag_id, task_id, dataset_name) = (
+                        SELECT recorded_at, dag_id, task_id, dataset_name
+                        FROM pipeline_api_metrics
+                        WHERE dataset_name = '{ds_name}'
+                        ORDER BY recorded_at DESC
+                        LIMIT 1
+                    );
+                    """
+                ],
+            )
+    except Exception as exc:
+        LOGGER.warning("Could not update pipeline_api_metrics validation stage: %s", exc)
+
+    try:
         api_df = postgres.get_pandas_df(
             """
-            SELECT success
+            SELECT success, http_success, parse_success, validation_success, db_ingestion_success
             FROM pipeline_api_metrics
             WHERE recorded_at >= NOW() - INTERVAL '7 days'
             """
         )
-        api_success_rate = round(float(api_df["success"].astype(bool).mean() * 100.0), 2) if not api_df.empty else None
-    except Exception:
+        if api_df.empty:
+            api_success_rate = None
+        else:
+            stage_ok = api_df["success"].astype(bool).copy()
+            for col in ("http_success", "parse_success", "validation_success", "db_ingestion_success"):
+                stage_ok = stage_ok & (api_df[col] != False)  # noqa: E712
+            api_success_rate = round(float(stage_ok.mean() * 100.0), 2)
+    except Exception as exc:
+        LOGGER.warning("Could not compute 7d API success rate: %s", exc)
         api_success_rate = None
 
     upsert_table(
@@ -229,6 +266,17 @@ def evaluate_api_and_build_report(**context):
             else "PASS"
         )
     )
+    record_pipeline_execution_report(
+        postgres,
+        "weather_data_quality_dag",
+        "evaluate_api_and_build_report",
+        "SUCCESS" if overall_status != "CRITICAL_FAIL" else "FAILED",
+        records_processed=len(combined),
+        failure_reason=(
+            f"overall_status={overall_status}" if overall_status == "CRITICAL_FAIL" else None
+        ),
+        details=f"weather={weather_summary['quality_status']} aq={aq_summary['quality_status']} api_7d_pct={api_success_rate}",
+    )
     return {
         "overall_status": overall_status,
         "weather_summary": weather_summary,
@@ -249,6 +297,18 @@ def gate_downstream_pipeline(**context):
             f"Critical data quality failure detected; blocking feature engineering. "
             f"Weather={report['weather_summary']} AirQuality={report['aq_summary']}"
         )
+        try:
+            postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+            record_pipeline_execution_report(
+                postgres,
+                "weather_data_quality_dag",
+                "gate_downstream_pipeline",
+                "FAILED",
+                records_processed=0,
+                failure_reason=message,
+            )
+        except Exception:
+            pass
         send_pipeline_alert(
             subject="[Weather Pipeline] Critical Data Quality Gate Failure",
             html_content=f"<p>{message}</p>",

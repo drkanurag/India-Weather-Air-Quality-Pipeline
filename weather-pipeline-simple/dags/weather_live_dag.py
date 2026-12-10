@@ -15,9 +15,11 @@ from pipeline_utils import (
     dataframe_records,
     ensure_readonly_analytics_role,
     fetch_open_meteo_with_metrics,
+    finalize_api_metric,
     ist_today,
     parse_open_meteo_response,
     record_api_metrics,
+    record_pipeline_execution_report,
     replace_table,
     run_sql_statements,
     save_dataframe,
@@ -101,13 +103,22 @@ def fetch_live_readings():
 
     try:
         weather_df = parse_open_meteo_response(weather_payload, WEATHER_CURRENT_VARS, mode="current")
+        weather_metric = finalize_api_metric(weather_metric, parse_success=True)
         weather_df, w_dups = validate_and_clean_live_frame(weather_df, WEATHER_CURRENT_VARS)
         weather_metric["duplicates_detected"] = int(w_dups)
+        weather_metric = finalize_api_metric(weather_metric, validation_success=not weather_df.empty)
 
         aq_df = parse_open_meteo_response(aq_payload, AIR_QUALITY_CURRENT_VARS, mode="current")
+        aq_metric = finalize_api_metric(aq_metric, parse_success=True)
         aq_df, aq_dups = validate_and_clean_live_frame(aq_df, AIR_QUALITY_CURRENT_VARS)
         aq_metric["duplicates_detected"] = int(aq_dups)
+        aq_metric = finalize_api_metric(aq_metric, validation_success=not aq_df.empty)
+    except Exception as exc:
+        weather_metric = finalize_api_metric(weather_metric, parse_success=False, error_reason=str(exc))
+        aq_metric = finalize_api_metric(aq_metric, parse_success=False, error_reason=str(exc))
+        raise
     finally:
+        metrics[:] = [weather_metric, aq_metric]
         _safe_record_metrics(postgres, metrics)
 
     w_invalid_map = (
@@ -170,20 +181,66 @@ def append_to_postgres():
         *LIVE_METRIC_COLUMNS,
     ]
     updates = ", ".join(f"{col} = EXCLUDED.{col}" for col in update_cols)
-    upsert_table(
-        postgres,
-        ensure_sql,
-        f"""
-        INSERT INTO weather_live_readings ({', '.join(LIVE_COLUMNS)})
-        VALUES %s
-        ON CONFLICT (observed_at, city) DO UPDATE SET {updates}
-        """,
-        dataframe_records(dataframe[LIVE_COLUMNS]),
-    )
-    run_sql_statements(
-        postgres,
-        ["DELETE FROM weather_live_readings WHERE observed_at < NOW() - INTERVAL '30 days'"],
-    )
+    try:
+        upsert_table(
+            postgres,
+            ensure_sql,
+            f"""
+            INSERT INTO weather_live_readings ({', '.join(LIVE_COLUMNS)})
+            VALUES %s
+            ON CONFLICT (observed_at, city) DO UPDATE SET {updates}
+            """,
+            dataframe_records(dataframe[LIVE_COLUMNS]),
+        )
+        run_sql_statements(
+            postgres,
+            [
+                "DELETE FROM weather_live_readings WHERE observed_at < NOW() - INTERVAL '30 days'",
+                """
+                UPDATE pipeline_api_metrics
+                SET db_ingestion_success = TRUE,
+                    success = COALESCE(http_success, TRUE)
+                              AND COALESCE(parse_success, TRUE)
+                              AND COALESCE(validation_success, TRUE)
+                WHERE dag_id = 'weather_live_dag'
+                  AND recorded_at >= NOW() - INTERVAL '30 minutes'
+                  AND db_ingestion_success IS NULL;
+                """,
+            ],
+        )
+        record_pipeline_execution_report(
+            postgres,
+            "weather_live_dag",
+            "append_to_postgres",
+            "SUCCESS",
+            records_processed=len(dataframe),
+            details=f"stale_or_mismatched={int(dataframe['is_stale_or_mismatched'].sum())}",
+        )
+    except Exception as exc:
+        try:
+            run_sql_statements(
+                postgres,
+                [
+                    """
+                    UPDATE pipeline_api_metrics
+                    SET db_ingestion_success = FALSE, success = FALSE
+                    WHERE dag_id = 'weather_live_dag'
+                      AND recorded_at >= NOW() - INTERVAL '30 minutes'
+                      AND db_ingestion_success IS NULL;
+                    """
+                ],
+            )
+            record_pipeline_execution_report(
+                postgres,
+                "weather_live_dag",
+                "append_to_postgres",
+                "FAILED",
+                records_processed=0,
+                failure_reason=str(exc),
+            )
+        except Exception:
+            pass
+        raise
     ensure_readonly_analytics_role(postgres)
 
 

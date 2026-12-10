@@ -36,8 +36,8 @@ docker compose ps
 - **7 Airflow DAGs**: `weather_master_pipeline_dag`, `weather_ingestion_dag`, `weather_data_quality_dag`, `weather_features_dag`, `weather_scoring_dag`, `weather_live_dag`, plus optional `weather_forecast_analytics_dag`.
 - **Automated Data Quality Gate**: Validates completeness, missing values, duplicates, variable ranges, and timestamps into `data_quality_reports` and `data/quality/data_quality_report_<date>.csv` before feature engineering runs.
 - **Timestamp-Aware Live Sync**: Preserves separate weather and air-quality observation timestamps with tolerance/staleness flagging (`weather_live_readings`, 30-day retention).
-- **Calendar-Aware Features & Historical Scoring**: Continuous calendar rolling PM2.5 averages, completeness %, DoD/WoW deltas, `0–9` risk scoring with `Low`/`Moderate`/`High`/`Severe`/`Insufficient Data` categories, confidence indicators, and full 60-day historical scoring (`city_score_history`).
-- **Measurable KPIs**: Actual vs. target metrics stored in `pipeline_kpi_metrics` and `data/kpis/pipeline_kpis_<date>.csv`.
+- **Calendar-Aware Features & Historical Scoring**: Continuous calendar rolling PM2.5 averages, completeness %, DoD/WoW deltas, `0–9` risk scoring with `Low`/`Moderate`/`High`/`Severe`/`Insufficient Data` categories, confidence indicators, and full standardized lookback historical scoring (`PIPELINE_HISTORICAL_DAYS`, default `90` days, `city_score_history`).
+- **Measurable KPIs & Execution Reports**: Actual vs. target metrics in `pipeline_kpi_metrics`, stage-separated telemetry in `pipeline_api_metrics`, execution status reports in `pipeline_execution_reports`, and unit/PostgreSQL/API/deployment integration tests (see [`weather-pipeline-simple/docs/EXECUTION_REPORT.md`](weather-pipeline-simple/docs/EXECUTION_REPORT.md)).
 - **27-Card Metabase Dashboard**: 8 KPI summary cards, 12 core analytical visualisations, 3 DQ/KPI/sync tables, a Geographical India City Risk & AQI pin map, 3 optional forecast/anomaly cards (24 core cards when optional analytics tables are not yet populated), and 4 Field Filters provisioned via `weather-pipeline-simple/metabase/setup_metabase.py`.
 
 ## Attribution

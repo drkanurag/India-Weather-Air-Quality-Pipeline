@@ -70,10 +70,34 @@ def api_request(base_url, method, path, payload=None, token=None):
 
 
 def ensure_database(base_url, token, pg_user, pg_password):
+    desired_details = {
+        "host": "postgres",
+        "port": 5432,
+        "dbname": "weather_pipeline_db",
+        "user": pg_user,
+        "password": pg_password,
+        "ssl": False,
+    }
     dbs = api_request(base_url, "GET", "/api/database", token=token).get("data", [])
     for db in dbs:
         if db.get("name") == "Weather Pipeline DB" or db.get("details", {}).get("dbname") == "weather_pipeline_db":
             db_id = db["id"]
+            current_user = db.get("details", {}).get("user")
+            if current_user != pg_user:
+                print(f"Updating existing Metabase DB connection (id={db_id}) user '{current_user}' -> '{pg_user}'")
+            # Always synchronize connection details so existing connections enforce the read-only role.
+            api_request(
+                base_url,
+                "PUT",
+                f"/api/database/{db_id}",
+                payload={
+                    "name": db.get("name", "Weather Pipeline DB"),
+                    "engine": "postgres",
+                    "details": {**db.get("details", {}), **desired_details},
+                    "auto_run_queries": True,
+                },
+                token=token,
+            )
             api_request(base_url, "POST", f"/api/database/{db_id}/sync_schema", token=token)
             return db_id
 
@@ -84,14 +108,7 @@ def ensure_database(base_url, token, pg_user, pg_password):
         payload={
             "name": "Weather Pipeline DB",
             "engine": "postgres",
-            "details": {
-                "host": "postgres",
-                "port": 5432,
-                "dbname": "weather_pipeline_db",
-                "user": pg_user,
-                "password": pg_password,
-                "ssl": False,
-            },
+            "details": desired_details,
             "auto_run_queries": True,
         },
         token=token,
@@ -311,7 +328,12 @@ def card_definitions(db_id, field_ids, available_tables=None):
                 "database": db_id,
                 "native": {
                     "query": (
-                        "SELECT TO_CHAR(MAX(observed_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI \"IST\"') AS latest_refresh_ist\n"
+                        "SELECT CASE\n"
+                        "           WHEN MAX(observed_at) IS NULL THEN 'NO DATA'\n"
+                        "           WHEN MAX(observed_at) >= NOW() - INTERVAL '90 minutes'\n"
+                        "           THEN TO_CHAR(MAX(observed_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI \"IST (FRESH)\"')\n"
+                        "           ELSE TO_CHAR(MAX(observed_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI \"IST (STALE)\"')\n"
+                        "       END AS latest_refresh_ist\n"
                         "FROM weather_live_readings;"
                     )
                 },
@@ -351,7 +373,9 @@ def card_definitions(db_id, field_ids, available_tables=None):
                 "database": db_id,
                 "native": {
                     "query": (
-                        "SELECT city, ROUND(temp_mean::numeric, 1) AS temp_mean_c,\n"
+                        "SELECT city, date AS observation_date,\n"
+                        "       CASE WHEN date >= ((NOW() AT TIME ZONE 'Asia/Kolkata')::date - 1) THEN 'CURRENT' ELSE 'STALE' END AS data_freshness,\n"
+                        "       ROUND(temp_mean::numeric, 1) AS temp_mean_c,\n"
                         "       ROUND(apparent_temp_max::numeric, 1) AS feels_like_max_c,\n"
                         "       ROUND(rain_sum_mm::numeric, 1) AS rain_mm,\n"
                         "       ROUND(pm25_mean::numeric, 1) AS pm25_ug_m3,\n"
@@ -457,9 +481,7 @@ def card_definitions(db_id, field_ids, available_tables=None):
                     "query": (
                         "SELECT observed_at, city, temperature_2m\n"
                         "FROM weather_live_readings\n"
-                        "WHERE observed_at >= (\n"
-                        "    SELECT MAX(observed_at) FROM weather_live_readings WHERE NOT is_stale_or_mismatched\n"
-                        ") - INTERVAL '24 hours'\n"
+                        "WHERE observed_at >= NOW() - INTERVAL '24 hours'\n"
                         "  AND NOT is_stale_or_mismatched\n"
                         "  AND temperature_2m IS NOT NULL\n"
                         "  [[AND {{city}}]]\n"
@@ -523,9 +545,7 @@ def card_definitions(db_id, field_ids, available_tables=None):
                     "query": (
                         "SELECT observed_at, city, us_aqi\n"
                         "FROM weather_live_readings\n"
-                        "WHERE observed_at >= (\n"
-                        "    SELECT MAX(observed_at) FROM weather_live_readings WHERE NOT is_stale_or_mismatched\n"
-                        ") - INTERVAL '24 hours'\n"
+                        "WHERE observed_at >= NOW() - INTERVAL '24 hours'\n"
                         "  AND NOT is_stale_or_mismatched\n"
                         "  AND us_aqi IS NOT NULL\n"
                         "  [[AND {{city}}]]\n"
@@ -775,8 +795,14 @@ def card_definitions(db_id, field_ids, available_tables=None):
                         "SELECT DISTINCT ON (city) city,\n"
                         "       weather_observed_at AT TIME ZONE 'Asia/Kolkata' AS weather_ist,\n"
                         "       air_quality_observed_at AT TIME ZONE 'Asia/Kolkata' AS aq_ist,\n"
-                        "       timestamp_diff_minutes, sync_status, is_stale_or_mismatched,\n"
-                        "       invalid_values_count\n"
+                        "       timestamp_diff_minutes,\n"
+                        "       ROUND(EXTRACT(EPOCH FROM (NOW() - observed_at)) / 60.0, 1) AS age_minutes,\n"
+                        "       CASE\n"
+                        "           WHEN observed_at < NOW() - INTERVAL '90 minutes' THEN 'STALE'\n"
+                        "           WHEN is_stale_or_mismatched THEN sync_status\n"
+                        "           ELSE 'FRESH'\n"
+                        "       END AS dynamic_freshness,\n"
+                        "       sync_status, is_stale_or_mismatched, invalid_values_count\n"
                         "FROM weather_live_readings\n"
                         "WHERE 1=1 [[AND {{city}}]]\n"
                         "ORDER BY city, observed_at DESC;"
@@ -932,8 +958,12 @@ def main():
     if not email or not password:
         raise SystemExit("Set METABASE_EMAIL and METABASE_PASSWORD before running this script.")
 
-    pg_user = os.environ.get("METABASE_ANALYTICS_USER") or os.environ.get("POSTGRES_USER", "airflow")
-    pg_password = os.environ.get("METABASE_ANALYTICS_PASSWORD") or os.environ.get("POSTGRES_PASSWORD", "")
+    pg_user = os.environ.get("METABASE_ANALYTICS_USER", "metabase_ro").strip() or "metabase_ro"
+    pg_password = os.environ.get("METABASE_ANALYTICS_PASSWORD", "").strip()
+    if not pg_password:
+        raise SystemExit(
+            "Set METABASE_ANALYTICS_PASSWORD for the read-only Metabase account before running setup_metabase.py."
+        )
 
     session = api_request(
         base_url,

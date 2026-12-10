@@ -56,7 +56,12 @@
    ```
 8. **KPI: Latest live refresh (IST)** (`scalar`):
    ```sql
-   SELECT TO_CHAR(MAX(observed_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI "IST"') AS latest_refresh_ist
+   SELECT CASE
+              WHEN MAX(observed_at) IS NULL THEN 'NO DATA'
+              WHEN MAX(observed_at) >= NOW() - INTERVAL '90 minutes'
+              THEN TO_CHAR(MAX(observed_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI "IST (FRESH)"')
+              ELSE TO_CHAR(MAX(observed_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI "IST (STALE)"')
+          END AS latest_refresh_ist
    FROM weather_live_readings;
    ```
 
@@ -75,7 +80,9 @@ ORDER BY risk_score DESC, aqi_max DESC NULLS LAST, city;
 ### 2. Latest city-wise snapshot (`table`)
 - **Filter mapping**: `{{city}}` -> `weather_dashboard_latest.city`, `{{risk_category}}` -> `weather_dashboard_latest.risk_category`, `{{aqi_category}}` -> `weather_dashboard_latest.aqi_category`.
 ```sql
-SELECT city, ROUND(temp_mean::numeric, 1) AS temp_mean_c,
+SELECT city, date AS observation_date,
+       CASE WHEN date >= ((NOW() AT TIME ZONE 'Asia/Kolkata')::date - 1) THEN 'CURRENT' ELSE 'STALE' END AS data_freshness,
+       ROUND(temp_mean::numeric, 1) AS temp_mean_c,
        ROUND(apparent_temp_max::numeric, 1) AS feels_like_max_c,
        ROUND(rain_sum_mm::numeric, 1) AS rain_mm,
        ROUND(pm25_mean::numeric, 1) AS pm25_ug_m3,
@@ -111,9 +118,7 @@ ORDER BY risk_score DESC NULLS LAST, city;
 ```sql
 SELECT observed_at, city, temperature_2m
 FROM weather_live_readings
-WHERE observed_at >= (
-    SELECT MAX(observed_at) FROM weather_live_readings WHERE NOT is_stale_or_mismatched
-) - INTERVAL '24 hours'
+WHERE observed_at >= NOW() - INTERVAL '24 hours'
   AND NOT is_stale_or_mismatched
   AND temperature_2m IS NOT NULL
   [[AND {{city}}]]
@@ -135,9 +140,7 @@ ORDER BY observation_date, city;
 ```sql
 SELECT observed_at, city, us_aqi
 FROM weather_live_readings
-WHERE observed_at >= (
-    SELECT MAX(observed_at) FROM weather_live_readings WHERE NOT is_stale_or_mismatched
-) - INTERVAL '24 hours'
+WHERE observed_at >= NOW() - INTERVAL '24 hours'
   AND NOT is_stale_or_mismatched
   AND us_aqi IS NOT NULL
   [[AND {{city}}]]
@@ -235,8 +238,14 @@ ORDER BY kpi_name;
 SELECT DISTINCT ON (city) city,
        weather_observed_at AT TIME ZONE 'Asia/Kolkata' AS weather_ist,
        air_quality_observed_at AT TIME ZONE 'Asia/Kolkata' AS aq_ist,
-       timestamp_diff_minutes, sync_status, is_stale_or_mismatched,
-       invalid_values_count
+       timestamp_diff_minutes,
+       ROUND(EXTRACT(EPOCH FROM (NOW() - observed_at)) / 60.0, 1) AS age_minutes,
+       CASE
+           WHEN observed_at < NOW() - INTERVAL '90 minutes' THEN 'STALE'
+           WHEN is_stale_or_mismatched THEN sync_status
+           ELSE 'FRESH'
+       END AS dynamic_freshness,
+       sync_status, is_stale_or_mismatched, invalid_values_count
 FROM weather_live_readings
 WHERE 1=1 [[AND {{city}}]]
 ORDER BY city, observed_at DESC;

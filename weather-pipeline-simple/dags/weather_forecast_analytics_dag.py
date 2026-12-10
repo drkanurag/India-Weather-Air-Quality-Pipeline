@@ -16,8 +16,10 @@ from pipeline_utils import (
     dataframe_records,
     ensure_readonly_analytics_role,
     fetch_open_meteo_with_metrics,
+    finalize_api_metric,
     ist_today,
     record_api_metrics,
+    record_pipeline_execution_report,
     replace_table,
     save_dataframe,
     upsert_table,
@@ -47,10 +49,16 @@ def fetch_7d_weather_forecast():
         dag_id="weather_forecast_analytics_dag",
         task_id="fetch_7d_weather_forecast",
     )
-    forecast_df = parse_7d_weather_forecast(payload)
-    postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    record_api_metrics(postgres, [metric])
+    try:
+        forecast_df = parse_7d_weather_forecast(payload)
+        metric = finalize_api_metric(metric, parse_success=True, validation_success=not forecast_df.empty)
+    except Exception as exc:
+        metric = finalize_api_metric(metric, parse_success=False, error_reason=str(exc))
+        postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+        record_api_metrics(postgres, [metric])
+        raise
 
+    postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     cols = [
         "forecast_date",
         "city",
@@ -60,28 +68,35 @@ def fetch_7d_weather_forecast():
         "is_forecast",
         "fetched_at",
     ]
-    replace_table(
-        postgres,
-        """
-        CREATE TABLE IF NOT EXISTS weather_7d_forecast (
-            forecast_date DATE NOT NULL,
-            city TEXT NOT NULL,
-            latitude DOUBLE PRECISION NOT NULL,
-            longitude DOUBLE PRECISION NOT NULL,
-            temperature_2m_max DOUBLE PRECISION,
-            temperature_2m_min DOUBLE PRECISION,
-            apparent_temperature_max DOUBLE PRECISION,
-            precipitation_sum DOUBLE PRECISION,
-            wind_speed_10m_max DOUBLE PRECISION,
-            is_forecast BOOLEAN NOT NULL,
-            fetched_at TIMESTAMPTZ NOT NULL,
-            PRIMARY KEY (forecast_date, city)
-        );
-        TRUNCATE TABLE weather_7d_forecast;
-        """,
-        f"INSERT INTO weather_7d_forecast ({', '.join(cols)}) VALUES %s",
-        dataframe_records(forecast_df[cols]),
-    )
+    try:
+        replace_table(
+            postgres,
+            """
+            CREATE TABLE IF NOT EXISTS weather_7d_forecast (
+                forecast_date DATE NOT NULL,
+                city TEXT NOT NULL,
+                latitude DOUBLE PRECISION NOT NULL,
+                longitude DOUBLE PRECISION NOT NULL,
+                temperature_2m_max DOUBLE PRECISION,
+                temperature_2m_min DOUBLE PRECISION,
+                apparent_temperature_max DOUBLE PRECISION,
+                precipitation_sum DOUBLE PRECISION,
+                wind_speed_10m_max DOUBLE PRECISION,
+                is_forecast BOOLEAN NOT NULL,
+                fetched_at TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (forecast_date, city)
+            );
+            TRUNCATE TABLE weather_7d_forecast;
+            """,
+            f"INSERT INTO weather_7d_forecast ({', '.join(cols)}) VALUES %s",
+            dataframe_records(forecast_df[cols]),
+        )
+        metric = finalize_api_metric(metric, db_ingestion_success=True)
+        record_api_metrics(postgres, [metric])
+    except Exception as exc:
+        metric = finalize_api_metric(metric, db_ingestion_success=False, error_reason=str(exc))
+        record_api_metrics(postgres, [metric])
+        raise
     LOGGER.info("Stored 7-day weather forecast rows=%s", len(forecast_df))
 
 
@@ -183,23 +198,36 @@ def export_analytics_csv():
     if not forecast_df.empty:
         save_dataframe(forecast_df, f"analytics/weather_7d_forecast_{today}.csv")
 
+    pm25_count = 0
     try:
         pm25_df = postgres.get_pandas_df(
             "SELECT * FROM city_pm25_forecasts ORDER BY forecast_date DESC, city"
         )
         if not pm25_df.empty:
+            pm25_count = len(pm25_df)
             save_dataframe(pm25_df, f"analytics/pm25_forecasts_{today}.csv")
     except Exception as exc:
         LOGGER.warning("Skipping pm25_forecasts CSV export: %s", exc)
 
+    anom_count = 0
     try:
         anom_df = postgres.get_pandas_df(
             "SELECT * FROM city_environmental_anomalies ORDER BY date DESC, city, metric_name"
         )
         if not anom_df.empty:
+            anom_count = len(anom_df)
             save_dataframe(anom_df, f"analytics/environmental_anomalies_{today}.csv")
     except Exception as exc:
         LOGGER.warning("Skipping environmental_anomalies CSV export: %s", exc)
+
+    record_pipeline_execution_report(
+        postgres,
+        "weather_forecast_analytics_dag",
+        "export_analytics_csv",
+        "SUCCESS",
+        records_processed=len(forecast_df) + pm25_count + anom_count,
+        details=f"forecast_7d={len(forecast_df)} pm25_ml={pm25_count} anomalies={anom_count}",
+    )
 
 
 with DAG(

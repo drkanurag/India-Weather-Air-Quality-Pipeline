@@ -125,20 +125,21 @@ Open-Meteo APIs ──▶ [weather_ingestion_dag] ──▶ weather_raw_hourly +
 
 ## 8. API Source & Telemetry Documentation
 - **Weather Forecast Endpoint**: `https://api.open-meteo.com/v1/forecast`
-  - Hourly: `temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,wind_speed_10m,surface_pressure,cloud_cover,wind_gusts_10m` (`past_days=90`, `forecast_days=1`, `timezone=Asia/Kolkata`)
+  - Hourly: `temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,wind_speed_10m,surface_pressure,cloud_cover,wind_gusts_10m` (`past_days=${PIPELINE_HISTORICAL_DAYS:-90}`, `forecast_days=1`, `timezone=Asia/Kolkata`; Open-Meteo `/v1/forecast` verified range: `0..93` `past_days`, capped at `92` by `OPEN_METEO_FORECAST_MAX_PAST_DAYS`)
   - Live: `current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,wind_speed_10m,surface_pressure,cloud_cover,wind_gusts_10m`
   - Optional 7d Forecast: `daily=temperature_2m_max,temperature_2m_min,apparent_temperature_max,precipitation_sum,wind_speed_10m_max` (`forecast_days=7`)
 - **Air Quality Endpoint**: `https://air-quality-api.open-meteo.com/v1/air-quality`
-  - Hourly: `pm10,pm2_5,nitrogen_dioxide,ozone,us_aqi,carbon_monoxide,sulphur_dioxide,dust,uv_index` (`past_days=90`, `forecast_days=1`, `timezone=Asia/Kolkata`)
+  - Hourly: `pm10,pm2_5,nitrogen_dioxide,ozone,us_aqi,carbon_monoxide,sulphur_dioxide,dust,uv_index` (`past_days=${PIPELINE_HISTORICAL_DAYS:-90}`, `forecast_days=1`, `timezone=Asia/Kolkata`)
   - Live: `current=pm2_5,pm10,us_aqi,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,dust,uv_index`
-- **Multi-City Batching & Resilience**: Sends all configured cities (`config/cities.json`) in a single HTTP GET call (`timeout=30s`, `Retry(total=3, backoff_factor=1.0)` for HTTP `429, 500, 502, 503, 504`). Reads JSON error `reason` on HTTP `>= 400`, validates list length == city count, drops future hours `> now(Asia/Kolkata)`, preserves nulls as `NaN`/`NULL`, and logs every request (success/failure, status, latency ms, record count) to `pipeline_api_metrics`.
+- **Multi-City Batching & Resilience**: Sends all configured cities (`config/cities.json`) in a single HTTP GET call (`timeout=30s`, `Retry(total=3, backoff_factor=1.0)` for HTTP `429, 500, 502, 503, 504`). Reads JSON error `reason` on HTTP `>= 400`, validates list length == city count, drops future hours `> now(Asia/Kolkata)`, preserves nulls as `NaN`/`NULL`, and logs stage-separated telemetry (`http_success`, `parse_success`, `validation_success`, `db_ingestion_success`, `duplicates_detected`) to `pipeline_api_metrics` plus run outcomes to `pipeline_execution_reports`.
 
 ## 9. Database Architecture & Data Dictionary
 PostgreSQL runs two databases created by `initdb/01_create_databases.sql`: `weather_pipeline_db` (analytics warehouse) and `metabase` (Metabase settings). `initdb/02_create_readonly_user.sh` creates `metabase_ro` with read-only `SELECT` privileges (including `ALTER DEFAULT PRIVILEGES`), and `ensure_readonly_analytics_role` also ensures these read-only grants on existing upgraded deployments. Snapshot tables use atomic transactions (`CREATE TABLE IF NOT EXISTS` + `TRUNCATE` + `ALTER TABLE ...` + `INSERT`), while longitudinal tables (`weather_raw_hourly`, `air_quality_raw_hourly`, `weather_features_final`, `city_score_history`, `weather_live_readings`) use `ON CONFLICT DO UPDATE` upserts so multi-month history is preserved across refreshes.
 
 - **`weather_raw_hourly`** (`PK: observed_at, city`): `observed_at` (`TIMESTAMPTZ`), `city`, `temperature_2m`, `relative_humidity_2m`, `apparent_temperature`, `precipitation`, `wind_speed_10m`, `surface_pressure`, `cloud_cover`, `wind_gusts_10m`.
 - **`air_quality_raw_hourly`** (`PK: observed_at, city`): `observed_at` (`TIMESTAMPTZ`), `city`, `pm10`, `pm2_5`, `nitrogen_dioxide`, `ozone`, `us_aqi`, `carbon_monoxide`, `sulphur_dioxide`, `dust`, `uv_index`.
-- **`pipeline_api_metrics`** (`PK: recorded_at, dag_id, task_id, dataset_name`): `mode`, `endpoint`, `http_status`, `success`, `duration_ms`, `records_fetched`, `error_reason`, `duplicates_detected`.
+- **`pipeline_api_metrics`** (`PK: recorded_at, dag_id, task_id, dataset_name`): `mode`, `endpoint`, `http_status`, `http_success`, `parse_success`, `validation_success`, `db_ingestion_success`, `success`, `duration_ms`, `records_fetched`, `error_reason`, `duplicates_detected`.
+- **`pipeline_execution_reports`** (`PK: executed_at, dag_id, task_id`): `execution_status` (`SUCCESS`/`FAILED`), `records_processed`, `failure_reason`, `details`.
 - **`data_quality_reports`** (`PK: report_date, dataset_name, city`): `total_rows`, `complete_day_rows`, `expected_complete_day_rows`, `completeness_pct`, `missing_values_count`, `missing_dates_count`, `missing_observations_count`, `duplicate_records_count`, `ingestion_duplicates_detected`, `out_of_range_count`, `invalid_timestamp_count`, `future_timestamp_count`, `quality_status` (`PASS`/`WARN`/`CRITICAL_FAIL`), `notes`.
 - **`weather_features_final`** (`PK: date, city`): `temp_mean`, `temp_max`, `temp_min`, `apparent_temp_max`, `humidity_mean`, `rain_sum_mm`, `wind_max_kmh`, `pm25_mean`, `pm10_mean`, `no2_mean`, `ozone_max`, `aqi_max`, `aqi_category`, `pm25_7d_avg`, `pm25_prev_7d_avg`, `pm25_rising_flag`, `heat_level`, `rain_flag`, `humid_flag`, `weather_obs_count`, `aq_obs_count`, `data_completeness_pct`, `temp_dod_change`, `temp_wow_change`, `pm25_dod_change`, `pm25_wow_change`, `pressure_mean_hpa`, `cloud_cover_mean_pct`, `wind_gusts_max_kmh`, `co_mean`, `so2_mean`, `dust_max`, `uv_index_max`.
 - **`city_risk_scores`** (`PK: city`): `latitude`, `longitude`, `risk_score` (`INTEGER NULL`, `CHECK 0..9`), `risk_category`, `score_status` (`OK`/`INSUFFICIENT_DATA`), `score_confidence` (`High`/`Medium`/`Low`), `data_completeness_pct`, `aqi_points`, `pm25_trend_points`, `heat_points`, `rain_points`, `humidity_points`, `contributing_factors`, `aqi_max`, `pm25_mean`, `apparent_temp_max`, `rain_sum_mm`, `score_date`, `run_date`.
@@ -183,17 +184,17 @@ All aggregations exclude the incomplete current `Asia/Kolkata` day (`date < ist_
 **Imputation Policy**: No synthetic interpolation is injected into raw or daily weather/AQI values; genuine `0` (e.g., `0.0 mm` rain) is preserved distinctly from `NULL` (unavailable). Historical rolling windows are calendar-aligned with `min_periods=5` of 7 days so isolated 1–2 day outages remain computable while multi-day outages stay `NULL`.
 
 ## 13. KPI Definitions & Targets
-Computed dynamically from PostgreSQL results in `pipeline_kpi_metrics` (reporting `NULL` with `kpi_status = 'NO_DATA'` when required source inputs are unavailable instead of fabricating `0` or `MET`):
+Computed dynamically from PostgreSQL results in `pipeline_kpi_metrics` (reporting `NULL` with `kpi_status = 'NO_DATA'` whenever source tables are unavailable or DB verification queries fail instead of fabricating `0` or `MET`):
 | KPI | Target | Source Table | Formula |
 |---|---|---|---|
-| `api_ingestion_success_rate_pct` | `>= 99%` | `pipeline_api_metrics` | `SUM(success) / COUNT(*) * 100` |
-| `hourly_data_completeness_pct` | `>= 95%` | `data_quality_reports` | `AVG(completeness_pct)` |
+| `api_ingestion_success_rate_pct` | `>= 99%` | `pipeline_api_metrics` | End-to-end stage success (`http_success`, `parse_success`, `validation_success`, `db_ingestion_success`) / `COUNT(*) * 100` |
+| `hourly_data_completeness_pct` | `>= 95%` | `data_quality_reports` | `AVG(completeness_pct)` against standardized `PIPELINE_HISTORICAL_DAYS` (default `90`) x `24h` calendar |
 | `cities_monitored_pct` | `100%` | `city_risk_scores` | `COUNT(DISTINCT city) / 8 * 100` |
 | `live_polling_interval_minutes` | `<= 15 min` | `pipeline_api_metrics` | Median delta between consecutive successful `weather_live_dag` (`weather_live`) execution timestamps |
-| `live_timestamp_sync_health_pct` | `>= 95%` | `weather_live_readings` | `%` of cities with latest live reading neither stale nor mismatched |
-| `duplicate_database_records` | `0` | `data_quality_reports` + tables | Direct DB duplicate key checks + raw & ingestion duplicate counts |
+| `live_timestamp_sync_health_pct` | `>= 95%` | `weather_live_readings` | `%` of cities with latest live reading dynamically fresh (`<= 90m` vs `NOW()`) and synchronized |
+| `duplicate_database_records` | `0` | `city_score_history` + core tables | Direct PostgreSQL duplicate-key count (separated from source API payload duplicates) |
 | `daily_risk_score_coverage_cities` | `8` | `city_risk_scores` | `COUNT(*) WHERE score_status = 'OK'` |
-| `historical_data_coverage_days` | `60 days` | `weather_features_final` | Minimum per-city `COUNT(DISTINCT date)` across all 8 configured cities |
+| `historical_data_coverage_days` | `90 days` (configurable) | `weather_features_final` | `MIN(COUNT(DISTINCT date))` of valid complete days (`completeness >= 75%`) within lookback window across all 8 cities |
 
 ## 14. Metabase Dashboard Documentation
 Dashboard: **India Environmental Intelligence Dashboard** (27 cards, timezone `Asia/Kolkata`, 5-minute auto-refresh, 4 Field Filter dashboard parameters: `City`, `Date range`, `Environmental risk category`, `AQI category`).
@@ -276,9 +277,16 @@ All ports are bound to `127.0.0.1` for security:
 ## 18. Testing & CI Instructions
 ```bash
 cd weather-pipeline-simple
-python -m unittest discover -s tests -v
+# 1. Unit & regression suite (works offline)
+python -m unittest discover -s tests -p "test_pipeline.py" -v
+
+# 2. Live Open-Meteo API integration tests
+RUN_LIVE_API_TESTS=1 python -m unittest discover -s tests -p "test_integration_api.py" -v
+
+# 3. Live deployment integration tests (after starting Docker Compose & provisioning Metabase)
+RUN_DEPLOYMENT_TESTS=1 python -m unittest discover -s tests -p "test_integration_deployment.py" -v
 ```
-GitHub Actions (`.github/workflows/tests.yml`) installs `apache-airflow[postgres]==2.9.2`, `pandas`, and `numpy` using the official Airflow 2.9.2 constraints file and executes the full test suite on pushes and pull requests.
+GitHub Actions (`.github/workflows/tests.yml`) runs three jobs: (1) `unit-tests` on Python 3.11 with Apache Airflow 2.9.2 (`constraints-3.11.txt`), (2) `postgres-integration-tests` against a real `postgres:15-alpine` service container (`test_integration_postgres.py`), and (3) `live-api-integration-tests` (`test_integration_api.py`). For genuine runtime evidence from the live deployment, see [`docs/EXECUTION_REPORT.md`](docs/EXECUTION_REPORT.md).
 
 ## 19. Troubleshooting Guide
 - **Open-Meteo HTTP 429 / Transient Failure**: `fetch_open_meteo_with_metrics` retries 3 times with exponential backoff. Wait a few minutes before re-triggering if rate-limited.
@@ -288,8 +296,8 @@ GitHub Actions (`.github/workflows/tests.yml`) installs `apache-airflow[postgres
 - **Linux Permission Denied in `logs/`**: Run `sudo chown -R 50000:0 logs data` and `chmod -R u+rwX,g+rwX logs data`.
 
 ## 20. Limitations & Future Scope
-- **Limitations**: Open-Meteo provides gridded numerical model estimates rather than physical ground-station sensors; 15-minute live ingestion is micro-batch polling rather than push streaming; US AQI differs from India's CPCB NAQI; Ridge PM2.5 forecasting uses 60 days of history without multi-year seasonality; `0–9` scores are educational indicators only.
-- **Future Scope**: Integrate CPCB ground-station feeds, compute official India NAQI sub-indices, add multi-year seasonal training data, and add automated screenshot regression checks for Metabase.
+- **Limitations**: Open-Meteo provides gridded numerical model estimates rather than physical ground-station sensors; 15-minute live ingestion is micro-batch polling rather than push streaming; US AQI differs from India's CPCB NAQI; single-call historical lookback is bounded to `14–92` days (`PIPELINE_HISTORICAL_DAYS`, default `90`) because Open-Meteo `/v1/forecast` rejects `past_days > 93`; Ridge PM2.5 forecasting uses 90 days of history without multi-year seasonality; `0–9` scores are educational indicators only.
+- **Future Scope**: Integrate CPCB ground-station feeds, compute official India NAQI sub-indices, extend lookback beyond 92 days via Open-Meteo Historical Weather Archive API backfill, and add automated headless UI screenshot capture in CI.
 
 ## 21. API Attribution & Licensing
 Weather and air-quality data by [Open-Meteo.com](https://open-meteo.com/), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
@@ -297,7 +305,7 @@ Weather and air-quality data by [Open-Meteo.com](https://open-meteo.com/), licen
 ## 22. Assignment Requirements Mapping
 | Academic Requirement | Project Implementation |
 |---|---|
-| 1. Appropriate APIs (batch, stream, or both) | Open-Meteo Weather & Air Quality APIs using **BOTH** 60-day daily batch (`weather_ingestion_dag`) and 15-minute micro-batch polling (`weather_live_dag`) |
+| 1. Appropriate APIs (batch, stream, or both) | Open-Meteo Weather & Air Quality APIs using **BOTH** configurable `90`-day daily batch (`weather_ingestion_dag`) and 15-minute micro-batch polling (`weather_live_dag`) |
 | 2. Minimum 3 Airflow DAGs | **7 DAGs** (`weather_master_pipeline_dag`, `weather_ingestion_dag`, `weather_data_quality_dag`, `weather_features_dag`, `weather_scoring_dag`, `weather_live_dag`, and optional `weather_forecast_analytics_dag`) |
-| 3. Minimum 3 meaningful CSV outputs | **10+ CSV output types** across `raw/`, `quality/`, `features/`, `scores/`, `dashboard/`, `live/`, `kpis/`, and `analytics/` |
-| 4. Compulsory Metabase dashboard | **India Environmental Intelligence Dashboard** with 8 KPI cards, 12 analytical charts, 3 DQ/KPI/sync cards, and 4 Field Filters (`metabase/setup_metabase.py` & `metabase/cards.md`) |
+| 3. Minimum 3 meaningful CSV outputs | **13 CSV output types** across `raw/`, `quality/`, `features/`, `scores/`, `dashboard/`, `live/`, `kpis/`, and `analytics/` |
+| 4. Compulsory Metabase dashboard | **India Environmental Intelligence Dashboard** with 8 KPI cards, 12 analytical charts, 3 DQ/KPI/sync cards, Geo map, 3 optional analytics cards, and 4 Field Filters (`metabase/setup_metabase.py` & `metabase/cards.md`) |

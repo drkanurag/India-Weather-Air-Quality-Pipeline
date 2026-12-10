@@ -16,6 +16,7 @@ from pipeline_utils import (
     build_feature_create_sql,
     dataframe_records,
     ist_today,
+    record_pipeline_execution_report,
     replace_table,
     run_sql_statements,
     save_dataframe,
@@ -169,6 +170,14 @@ def load_and_export():
     if features.empty:
         raise ValueError("Feature engineering produced no rows")
     save_dataframe(features, f"features/weather_features_{ist_today()}.csv")
+    record_pipeline_execution_report(
+        postgres,
+        "weather_features_dag",
+        "load_and_export",
+        "SUCCESS",
+        records_processed=len(features),
+        details=f"distinct_dates={features['date'].nunique()} cities={features['city'].nunique()}",
+    )
 
 
 with DAG(

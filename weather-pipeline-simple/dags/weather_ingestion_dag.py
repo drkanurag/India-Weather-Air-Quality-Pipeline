@@ -17,9 +17,12 @@ from pipeline_utils import (
     deduplicate_hourly_frame,
     ensure_readonly_analytics_role,
     fetch_open_meteo_with_metrics,
+    finalize_api_metric,
+    get_historical_lookback_days,
     ist_today,
     parse_open_meteo_response,
     record_api_metrics,
+    record_pipeline_execution_report,
     save_dataframe,
     send_pipeline_alert,
     upsert_table,
@@ -66,12 +69,13 @@ def _serialize_metric(metric):
 
 def fetch_weather_hourly():
     today = ist_today()
+    past_days = get_historical_lookback_days()
     try:
         payload, metric = fetch_open_meteo_with_metrics(
             WEATHER_ENDPOINT,
             {
                 "hourly": ",".join(WEATHER_HOURLY_VARS),
-                "past_days": 90,
+                "past_days": past_days,
                 "forecast_days": 1,
                 "timezone": "Asia/Kolkata",
             },
@@ -88,15 +92,26 @@ def fetch_weather_hourly():
         )
         raise
 
-    dataframe = parse_open_meteo_response(payload, WEATHER_HOURLY_VARS, mode="hourly")
+    try:
+        dataframe = parse_open_meteo_response(payload, WEATHER_HOURLY_VARS, mode="hourly")
+        metric = finalize_api_metric(metric, parse_success=True)
+    except Exception as exc:
+        metric = finalize_api_metric(metric, parse_success=False, error_reason=str(exc))
+        _record_failure_metric(metric)
+        raise
+
     dataframe, dup_count = deduplicate_hourly_frame(dataframe)
     metric["duplicates_detected"] = int(dup_count)
     if dataframe.empty:
+        metric = finalize_api_metric(metric, validation_success=False, error_reason="No hourly weather rows")
+        _record_failure_metric(metric)
         raise ValueError("Open-Meteo returned no hourly weather rows")
+    metric = finalize_api_metric(metric, validation_success=True)
     csv_path = save_dataframe(dataframe, f"raw/weather_raw_{today}.csv")
     LOGGER.info(
-        "Weather ingestion staged rows=%s duplicates_removed=%s csv=%s",
+        "Weather ingestion staged rows=%s lookback_days=%s source_duplicates_removed=%s csv=%s",
         len(dataframe),
+        past_days,
         dup_count,
         csv_path,
     )
@@ -105,12 +120,13 @@ def fetch_weather_hourly():
 
 def fetch_air_quality_hourly():
     today = ist_today()
+    past_days = get_historical_lookback_days()
     try:
         payload, metric = fetch_open_meteo_with_metrics(
             AIR_QUALITY_ENDPOINT,
             {
                 "hourly": ",".join(AIR_QUALITY_HOURLY_VARS),
-                "past_days": 90,
+                "past_days": past_days,
                 "forecast_days": 1,
                 "timezone": "Asia/Kolkata",
             },
@@ -127,15 +143,26 @@ def fetch_air_quality_hourly():
         )
         raise
 
-    dataframe = parse_open_meteo_response(payload, AIR_QUALITY_HOURLY_VARS, mode="hourly")
+    try:
+        dataframe = parse_open_meteo_response(payload, AIR_QUALITY_HOURLY_VARS, mode="hourly")
+        metric = finalize_api_metric(metric, parse_success=True)
+    except Exception as exc:
+        metric = finalize_api_metric(metric, parse_success=False, error_reason=str(exc))
+        _record_failure_metric(metric)
+        raise
+
     dataframe, dup_count = deduplicate_hourly_frame(dataframe)
     metric["duplicates_detected"] = int(dup_count)
     if dataframe.empty:
+        metric = finalize_api_metric(metric, validation_success=False, error_reason="No hourly air-quality rows")
+        _record_failure_metric(metric)
         raise ValueError("Open-Meteo returned no hourly air-quality rows")
+    metric = finalize_api_metric(metric, validation_success=True)
     csv_path = save_dataframe(dataframe, f"raw/airquality_raw_{today}.csv")
     LOGGER.info(
-        "Air-quality ingestion staged rows=%s duplicates_removed=%s csv=%s",
+        "Air-quality ingestion staged rows=%s lookback_days=%s source_duplicates_removed=%s csv=%s",
         len(dataframe),
+        past_days,
         dup_count,
         csv_path,
     )
@@ -163,43 +190,70 @@ def load_to_postgres(**context):
 
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
 
-    w_cols = ["observed_at", "city", *WEATHER_HOURLY_VARS]
-    w_updates = ", ".join(f"{col} = EXCLUDED.{col}" for col in WEATHER_HOURLY_VARS)
-    w_ensure_sql = "\n".join(
-        [
-            build_table_create_sql("weather_raw_hourly", WEATHER_RAW_SCHEMA, ("observed_at", "city")),
-            *build_table_alter_statements("weather_raw_hourly", WEATHER_RAW_SCHEMA),
-            "CREATE INDEX IF NOT EXISTS idx_weather_raw_hourly_city_time ON weather_raw_hourly (city, observed_at DESC);",
-        ]
-    )
-    upsert_table(
-        postgres,
-        w_ensure_sql,
-        f"INSERT INTO weather_raw_hourly ({', '.join(w_cols)}) VALUES %s ON CONFLICT (observed_at, city) DO UPDATE SET {w_updates}",
-        dataframe_records(weather_df[w_cols]),
-    )
-
-    aq_cols = ["observed_at", "city", *AIR_QUALITY_HOURLY_VARS]
-    aq_updates = ", ".join(f"{col} = EXCLUDED.{col}" for col in AIR_QUALITY_HOURLY_VARS)
-    aq_ensure_sql = "\n".join(
-        [
-            build_table_create_sql("air_quality_raw_hourly", AQ_RAW_SCHEMA, ("observed_at", "city")),
-            *build_table_alter_statements("air_quality_raw_hourly", AQ_RAW_SCHEMA),
-            "CREATE INDEX IF NOT EXISTS idx_air_quality_raw_hourly_city_time ON air_quality_raw_hourly (city, observed_at DESC);",
-        ]
-    )
-    upsert_table(
-        postgres,
-        aq_ensure_sql,
-        f"INSERT INTO air_quality_raw_hourly ({', '.join(aq_cols)}) VALUES %s ON CONFLICT (observed_at, city) DO UPDATE SET {aq_updates}",
-        dataframe_records(aq_df[aq_cols]),
-    )
-
     w_metric = dict(weather_meta["metric"])
     w_metric["duplicates_detected"] = int(weather_meta.get("duplicates", 0)) + int(weather_dups)
     aq_metric = dict(aq_meta["metric"])
     aq_metric["duplicates_detected"] = int(aq_meta.get("duplicates", 0)) + int(aq_dups)
+
+    try:
+        w_cols = ["observed_at", "city", *WEATHER_HOURLY_VARS]
+        w_updates = ", ".join(f"{col} = EXCLUDED.{col}" for col in WEATHER_HOURLY_VARS)
+        w_ensure_sql = "\n".join(
+            [
+                build_table_create_sql("weather_raw_hourly", WEATHER_RAW_SCHEMA, ("observed_at", "city")),
+                *build_table_alter_statements("weather_raw_hourly", WEATHER_RAW_SCHEMA),
+                "CREATE INDEX IF NOT EXISTS idx_weather_raw_hourly_city_time ON weather_raw_hourly (city, observed_at DESC);",
+            ]
+        )
+        upsert_table(
+            postgres,
+            w_ensure_sql,
+            f"INSERT INTO weather_raw_hourly ({', '.join(w_cols)}) VALUES %s ON CONFLICT (observed_at, city) DO UPDATE SET {w_updates}",
+            dataframe_records(weather_df[w_cols]),
+        )
+        w_metric = finalize_api_metric(w_metric, db_ingestion_success=True)
+
+        aq_cols = ["observed_at", "city", *AIR_QUALITY_HOURLY_VARS]
+        aq_updates = ", ".join(f"{col} = EXCLUDED.{col}" for col in AIR_QUALITY_HOURLY_VARS)
+        aq_ensure_sql = "\n".join(
+            [
+                build_table_create_sql("air_quality_raw_hourly", AQ_RAW_SCHEMA, ("observed_at", "city")),
+                *build_table_alter_statements("air_quality_raw_hourly", AQ_RAW_SCHEMA),
+                "CREATE INDEX IF NOT EXISTS idx_air_quality_raw_hourly_city_time ON air_quality_raw_hourly (city, observed_at DESC);",
+            ]
+        )
+        upsert_table(
+            postgres,
+            aq_ensure_sql,
+            f"INSERT INTO air_quality_raw_hourly ({', '.join(aq_cols)}) VALUES %s ON CONFLICT (observed_at, city) DO UPDATE SET {aq_updates}",
+            dataframe_records(aq_df[aq_cols]),
+        )
+        aq_metric = finalize_api_metric(aq_metric, db_ingestion_success=True)
+    except Exception as exc:
+        if w_metric.get("db_ingestion_success") is None:
+            w_metric = finalize_api_metric(w_metric, db_ingestion_success=False, error_reason=str(exc))
+        if aq_metric.get("db_ingestion_success") is None:
+            aq_metric = finalize_api_metric(aq_metric, db_ingestion_success=False, error_reason=str(exc))
+        record_api_metrics(postgres, [w_metric, aq_metric])
+        record_pipeline_execution_report(
+            postgres,
+            "weather_ingestion_dag",
+            "load_to_postgres",
+            "FAILED",
+            records_processed=0,
+            failure_reason=str(exc),
+        )
+        raise
+
     record_api_metrics(postgres, [w_metric, aq_metric])
+    record_pipeline_execution_report(
+        postgres,
+        "weather_ingestion_dag",
+        "load_to_postgres",
+        "SUCCESS",
+        records_processed=len(weather_df) + len(aq_df),
+        details=f"weather_rows={len(weather_df)} aq_rows={len(aq_df)} source_dups={w_metric['duplicates_detected'] + aq_metric['duplicates_detected']}",
+    )
     ensure_readonly_analytics_role(postgres)
     LOGGER.info(
         "Upserted raw tables weather_rows=%s (dups=%s) aq_rows=%s (dups=%s)",
