@@ -77,13 +77,8 @@ def _stage_dq_table(postgres, staging_table, report_df):
 
 def validate_weather_quality():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    df = postgres.get_pandas_df(
-        """
-        SELECT observed_at, city, temperature_2m, relative_humidity_2m,
-               apparent_temperature, precipitation, wind_speed_10m
-        FROM weather_raw_hourly
-        """
-    )
+    cols = ", ".join(["observed_at", "city", *WEATHER_HOURLY_VARS])
+    df = postgres.get_pandas_df(f"SELECT {cols} FROM weather_raw_hourly")
     report_df, summary = validate_hourly_dataset(
         df,
         dataset_name="weather_raw_hourly",
@@ -96,12 +91,8 @@ def validate_weather_quality():
 
 def validate_air_quality():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    df = postgres.get_pandas_df(
-        """
-        SELECT observed_at, city, pm10, pm2_5, nitrogen_dioxide, ozone, us_aqi
-        FROM air_quality_raw_hourly
-        """
-    )
+    cols = ", ".join(["observed_at", "city", *AIR_QUALITY_HOURLY_VARS])
+    df = postgres.get_pandas_df(f"SELECT {cols} FROM air_quality_raw_hourly")
     report_df, summary = validate_hourly_dataset(
         df,
         dataset_name="air_quality_raw_hourly",

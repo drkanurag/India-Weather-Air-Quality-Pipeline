@@ -111,7 +111,7 @@ ORDER BY risk_score DESC NULLS LAST, city;
 ```sql
 SELECT observed_at, city, temperature_2m
 FROM weather_live_readings
-WHERE observed_at >= NOW() - INTERVAL '24 hours'
+WHERE observed_at >= (SELECT MAX(observed_at) FROM weather_live_readings) - INTERVAL '24 hours'
   [[AND {{city}}]]
 ORDER BY observed_at, city;
 ```
@@ -131,7 +131,7 @@ ORDER BY observation_date, city;
 ```sql
 SELECT observed_at, city, us_aqi
 FROM weather_live_readings
-WHERE observed_at >= NOW() - INTERVAL '24 hours'
+WHERE observed_at >= (SELECT MAX(observed_at) FROM weather_live_readings) - INTERVAL '24 hours'
   [[AND {{city}}]]
 ORDER BY observed_at, city;
 ```
@@ -221,4 +221,45 @@ SELECT DISTINCT ON (city) city,
 FROM weather_live_readings
 WHERE 1=1 [[AND {{city}}]]
 ORDER BY city, observed_at DESC;
+```
+
+---
+
+## Geographical Map & Forecast / Anomaly Analytics Section (4 Cards)
+
+### Geo-1. India City Risk & AQI Map (`map` / pin)
+- **Filter mapping**: `{{city}}` -> `weather_dashboard_latest.city`, `{{risk_category}}` -> `weather_dashboard_latest.risk_category`, `{{aqi_category}}` -> `weather_dashboard_latest.aqi_category`.
+```sql
+SELECT city, latitude, longitude, risk_score, risk_category,
+       ROUND(aqi_max::numeric, 0) AS us_aqi_max,
+       ROUND(pm25_mean::numeric, 1) AS pm25_ug_m3,
+       ROUND(temp_mean::numeric, 1) AS temp_mean_c
+FROM weather_dashboard_latest
+WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+  [[AND {{city}}]] [[AND {{risk_category}}]] [[AND {{aqi_category}}]];
+```
+
+### A-1. 7-day temperature forecast (°C) (`line`)
+```sql
+SELECT forecast_date, city, temperature_2m_max
+FROM weather_7d_forecast
+ORDER BY forecast_date, city;
+```
+
+### A-2. Next-day PM2.5 ML forecast vs baseline (`table`)
+```sql
+SELECT forecast_date, city, predicted_pm25, persistence_baseline_pm25,
+       model_name, model_mae, baseline_mae, baseline_7d_mae, beats_baseline
+FROM city_pm25_forecasts
+WHERE forecast_date = (SELECT MAX(forecast_date) FROM city_pm25_forecasts)
+ORDER BY predicted_pm25 DESC;
+```
+
+### A-3. Environmental anomalies (MAD z-score) (`table`)
+```sql
+SELECT date, city, metric_name, observed_value, baseline_mean,
+       z_score, anomaly_direction
+FROM city_environmental_anomalies
+ORDER BY date DESC, ABS(z_score) DESC
+LIMIT 50;
 ```

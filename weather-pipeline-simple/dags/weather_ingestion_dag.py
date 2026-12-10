@@ -11,15 +11,17 @@ from pipeline_utils import (
     AIR_QUALITY_HOURLY_VARS,
     WEATHER_ENDPOINT,
     WEATHER_HOURLY_VARS,
+    build_table_alter_statements,
+    build_table_create_sql,
     dataframe_records,
     deduplicate_hourly_frame,
     fetch_open_meteo_with_metrics,
     ist_today,
     parse_open_meteo_response,
     record_api_metrics,
-    replace_table,
     save_dataframe,
     send_pipeline_alert,
+    upsert_table,
 )
 
 
@@ -31,6 +33,18 @@ DEFAULT_ARGS = {
     "retry_delay": timedelta(minutes=5),
     "email_on_failure": False,
 }
+
+WEATHER_RAW_SCHEMA = (
+    ("observed_at", "TIMESTAMPTZ NOT NULL"),
+    ("city", "TEXT NOT NULL"),
+    *((col, "DOUBLE PRECISION") for col in WEATHER_HOURLY_VARS),
+)
+
+AQ_RAW_SCHEMA = (
+    ("observed_at", "TIMESTAMPTZ NOT NULL"),
+    ("city", "TEXT NOT NULL"),
+    *((col, "DOUBLE PRECISION") for col in AIR_QUALITY_HOURLY_VARS),
+)
 
 
 def _record_failure_metric(metric):
@@ -56,7 +70,7 @@ def fetch_weather_hourly():
             WEATHER_ENDPOINT,
             {
                 "hourly": ",".join(WEATHER_HOURLY_VARS),
-                "past_days": 60,
+                "past_days": 90,
                 "forecast_days": 1,
                 "timezone": "Asia/Kolkata",
             },
@@ -94,7 +108,7 @@ def fetch_air_quality_hourly():
             AIR_QUALITY_ENDPOINT,
             {
                 "hourly": ",".join(AIR_QUALITY_HOURLY_VARS),
-                "past_days": 60,
+                "past_days": 90,
                 "forecast_days": 1,
                 "timezone": "Asia/Kolkata",
             },
@@ -145,62 +159,46 @@ def load_to_postgres(**context):
     aq_df, aq_dups = deduplicate_hourly_frame(aq_df)
 
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    replace_table(
-        postgres,
-        """
-        CREATE TABLE IF NOT EXISTS weather_raw_hourly (
-            observed_at TIMESTAMPTZ NOT NULL,
-            city TEXT NOT NULL,
-            temperature_2m DOUBLE PRECISION,
-            relative_humidity_2m DOUBLE PRECISION,
-            apparent_temperature DOUBLE PRECISION,
-            precipitation DOUBLE PRECISION,
-            wind_speed_10m DOUBLE PRECISION,
-            PRIMARY KEY (observed_at, city)
-        );
-        CREATE INDEX IF NOT EXISTS idx_weather_raw_hourly_city_time
-            ON weather_raw_hourly (city, observed_at DESC);
-        TRUNCATE TABLE weather_raw_hourly;
-        """,
-        """
-        INSERT INTO weather_raw_hourly
-            (observed_at, city, temperature_2m, relative_humidity_2m,
-             apparent_temperature, precipitation, wind_speed_10m)
-        VALUES %s
-        """,
-        dataframe_records(weather_df[["observed_at", "city", *WEATHER_HOURLY_VARS]]),
+
+    w_cols = ["observed_at", "city", *WEATHER_HOURLY_VARS]
+    w_updates = ", ".join(f"{col} = EXCLUDED.{col}" for col in WEATHER_HOURLY_VARS)
+    w_ensure_sql = "\n".join(
+        [
+            build_table_create_sql("weather_raw_hourly", WEATHER_RAW_SCHEMA, ("observed_at", "city")),
+            *build_table_alter_statements("weather_raw_hourly", WEATHER_RAW_SCHEMA),
+            "CREATE INDEX IF NOT EXISTS idx_weather_raw_hourly_city_time ON weather_raw_hourly (city, observed_at DESC);",
+        ]
     )
-    replace_table(
+    upsert_table(
         postgres,
-        """
-        CREATE TABLE IF NOT EXISTS air_quality_raw_hourly (
-            observed_at TIMESTAMPTZ NOT NULL,
-            city TEXT NOT NULL,
-            pm10 DOUBLE PRECISION,
-            pm2_5 DOUBLE PRECISION,
-            nitrogen_dioxide DOUBLE PRECISION,
-            ozone DOUBLE PRECISION,
-            us_aqi DOUBLE PRECISION,
-            PRIMARY KEY (observed_at, city)
-        );
-        CREATE INDEX IF NOT EXISTS idx_air_quality_raw_hourly_city_time
-            ON air_quality_raw_hourly (city, observed_at DESC);
-        TRUNCATE TABLE air_quality_raw_hourly;
-        """,
-        """
-        INSERT INTO air_quality_raw_hourly
-            (observed_at, city, pm10, pm2_5, nitrogen_dioxide, ozone, us_aqi)
-        VALUES %s
-        """,
-        dataframe_records(aq_df[["observed_at", "city", *AIR_QUALITY_HOURLY_VARS]]),
+        w_ensure_sql,
+        f"INSERT INTO weather_raw_hourly ({', '.join(w_cols)}) VALUES %s ON CONFLICT (observed_at, city) DO UPDATE SET {w_updates}",
+        dataframe_records(weather_df[w_cols]),
     )
+
+    aq_cols = ["observed_at", "city", *AIR_QUALITY_HOURLY_VARS]
+    aq_updates = ", ".join(f"{col} = EXCLUDED.{col}" for col in AIR_QUALITY_HOURLY_VARS)
+    aq_ensure_sql = "\n".join(
+        [
+            build_table_create_sql("air_quality_raw_hourly", AQ_RAW_SCHEMA, ("observed_at", "city")),
+            *build_table_alter_statements("air_quality_raw_hourly", AQ_RAW_SCHEMA),
+            "CREATE INDEX IF NOT EXISTS idx_air_quality_raw_hourly_city_time ON air_quality_raw_hourly (city, observed_at DESC);",
+        ]
+    )
+    upsert_table(
+        postgres,
+        aq_ensure_sql,
+        f"INSERT INTO air_quality_raw_hourly ({', '.join(aq_cols)}) VALUES %s ON CONFLICT (observed_at, city) DO UPDATE SET {aq_updates}",
+        dataframe_records(aq_df[aq_cols]),
+    )
+
     record_api_metrics(postgres, [weather_meta["metric"], aq_meta["metric"]])
     LOGGER.info(
-        "Loaded raw tables weather_rows=%s (dups=%s) aq_rows=%s (dups=%s)",
+        "Upserted raw tables weather_rows=%s (dups=%s) aq_rows=%s (dups=%s)",
         len(weather_df),
-        weather_dups,
+        weather_dups + int(weather_meta.get("duplicates", 0)),
         len(aq_df),
-        aq_dups,
+        aq_dups + int(aq_meta.get("duplicates", 0)),
     )
 
 

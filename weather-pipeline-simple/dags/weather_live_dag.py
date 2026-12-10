@@ -10,6 +10,8 @@ from pipeline_utils import (
     AIR_QUALITY_ENDPOINT,
     WEATHER_CURRENT_VARS,
     WEATHER_ENDPOINT,
+    build_table_alter_statements,
+    build_table_create_sql,
     dataframe_records,
     fetch_open_meteo_with_metrics,
     ist_today,
@@ -33,17 +35,20 @@ DEFAULT_ARGS = {
     "email_on_failure": False,
 }
 
-LIVE_COLUMNS = [
-    "observed_at",
-    "weather_observed_at",
-    "air_quality_observed_at",
-    "timestamp_diff_minutes",
-    "is_stale_or_mismatched",
-    "sync_status",
-    "city",
-    *WEATHER_CURRENT_VARS,
-    *AIR_QUALITY_CURRENT_VARS,
-]
+LIVE_SCHEMA = (
+    ("observed_at", "TIMESTAMPTZ NOT NULL"),
+    ("weather_observed_at", "TIMESTAMPTZ NOT NULL"),
+    ("air_quality_observed_at", "TIMESTAMPTZ"),
+    ("timestamp_diff_minutes", "DOUBLE PRECISION"),
+    ("is_stale_or_mismatched", "BOOLEAN NOT NULL"),
+    ("sync_status", "TEXT NOT NULL"),
+    ("city", "TEXT NOT NULL"),
+    *((col, "DOUBLE PRECISION") for col in WEATHER_CURRENT_VARS),
+    *((col, "DOUBLE PRECISION") for col in AIR_QUALITY_CURRENT_VARS),
+)
+
+LIVE_COLUMNS = [name for name, _ in LIVE_SCHEMA]
+LIVE_METRIC_COLUMNS = [*WEATHER_CURRENT_VARS, *AIR_QUALITY_CURRENT_VARS]
 
 
 def _safe_record_metrics(postgres, metrics):
@@ -101,27 +106,10 @@ def fetch_live_readings():
 
     replace_table(
         postgres,
-        """
+        f"""
         CREATE SCHEMA IF NOT EXISTS staging;
         DROP TABLE IF EXISTS staging.weather_live_staging;
-        CREATE TABLE staging.weather_live_staging (
-            observed_at TIMESTAMPTZ NOT NULL,
-            weather_observed_at TIMESTAMPTZ NOT NULL,
-            air_quality_observed_at TIMESTAMPTZ,
-            timestamp_diff_minutes DOUBLE PRECISION,
-            is_stale_or_mismatched BOOLEAN NOT NULL,
-            sync_status TEXT NOT NULL,
-            city TEXT NOT NULL,
-            temperature_2m DOUBLE PRECISION,
-            relative_humidity_2m DOUBLE PRECISION,
-            apparent_temperature DOUBLE PRECISION,
-            precipitation DOUBLE PRECISION,
-            wind_speed_10m DOUBLE PRECISION,
-            pm2_5 DOUBLE PRECISION,
-            pm10 DOUBLE PRECISION,
-            us_aqi DOUBLE PRECISION,
-            PRIMARY KEY (observed_at, city)
-        );
+        {build_table_create_sql("staging.weather_live_staging", LIVE_SCHEMA, ("observed_at", "city"))}
         """,
         f"INSERT INTO staging.weather_live_staging ({', '.join(LIVE_COLUMNS)}) VALUES %s",
         dataframe_records(synchronized[LIVE_COLUMNS]),
@@ -141,52 +129,29 @@ def append_to_postgres():
     if dataframe.empty:
         raise ValueError("No live readings staged for PostgreSQL upsert")
 
+    ensure_sql = "\n".join(
+        [
+            build_table_create_sql("weather_live_readings", LIVE_SCHEMA, ("observed_at", "city")),
+            *build_table_alter_statements("weather_live_readings", LIVE_SCHEMA),
+            "CREATE INDEX IF NOT EXISTS idx_weather_live_readings_city_time ON weather_live_readings (city, observed_at DESC);",
+        ]
+    )
+    update_cols = [
+        "weather_observed_at",
+        "air_quality_observed_at",
+        "timestamp_diff_minutes",
+        "is_stale_or_mismatched",
+        "sync_status",
+        *LIVE_METRIC_COLUMNS,
+    ]
+    updates = ", ".join(f"{col} = EXCLUDED.{col}" for col in update_cols)
     upsert_table(
         postgres,
-        """
-        CREATE TABLE IF NOT EXISTS weather_live_readings (
-            observed_at TIMESTAMPTZ NOT NULL,
-            weather_observed_at TIMESTAMPTZ NOT NULL,
-            air_quality_observed_at TIMESTAMPTZ,
-            timestamp_diff_minutes DOUBLE PRECISION,
-            is_stale_or_mismatched BOOLEAN NOT NULL,
-            sync_status TEXT NOT NULL,
-            city TEXT NOT NULL,
-            temperature_2m DOUBLE PRECISION,
-            relative_humidity_2m DOUBLE PRECISION,
-            apparent_temperature DOUBLE PRECISION,
-            precipitation DOUBLE PRECISION,
-            wind_speed_10m DOUBLE PRECISION,
-            pm2_5 DOUBLE PRECISION,
-            pm10 DOUBLE PRECISION,
-            us_aqi DOUBLE PRECISION,
-            PRIMARY KEY (observed_at, city)
-        );
-        ALTER TABLE weather_live_readings ADD COLUMN IF NOT EXISTS weather_observed_at TIMESTAMPTZ;
-        ALTER TABLE weather_live_readings ADD COLUMN IF NOT EXISTS air_quality_observed_at TIMESTAMPTZ;
-        ALTER TABLE weather_live_readings ADD COLUMN IF NOT EXISTS timestamp_diff_minutes DOUBLE PRECISION;
-        ALTER TABLE weather_live_readings ADD COLUMN IF NOT EXISTS is_stale_or_mismatched BOOLEAN;
-        ALTER TABLE weather_live_readings ADD COLUMN IF NOT EXISTS sync_status TEXT;
-        CREATE INDEX IF NOT EXISTS idx_weather_live_readings_city_time
-            ON weather_live_readings (city, observed_at DESC);
-        """,
+        ensure_sql,
         f"""
         INSERT INTO weather_live_readings ({', '.join(LIVE_COLUMNS)})
         VALUES %s
-        ON CONFLICT (observed_at, city) DO UPDATE SET
-            weather_observed_at = EXCLUDED.weather_observed_at,
-            air_quality_observed_at = EXCLUDED.air_quality_observed_at,
-            timestamp_diff_minutes = EXCLUDED.timestamp_diff_minutes,
-            is_stale_or_mismatched = EXCLUDED.is_stale_or_mismatched,
-            sync_status = EXCLUDED.sync_status,
-            temperature_2m = EXCLUDED.temperature_2m,
-            relative_humidity_2m = EXCLUDED.relative_humidity_2m,
-            apparent_temperature = EXCLUDED.apparent_temperature,
-            precipitation = EXCLUDED.precipitation,
-            wind_speed_10m = EXCLUDED.wind_speed_10m,
-            pm2_5 = EXCLUDED.pm2_5,
-            pm10 = EXCLUDED.pm10,
-            us_aqi = EXCLUDED.us_aqi
+        ON CONFLICT (observed_at, city) DO UPDATE SET {updates}
         """,
         dataframe_records(dataframe[LIVE_COLUMNS]),
     )

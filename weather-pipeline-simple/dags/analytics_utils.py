@@ -1,4 +1,4 @@
-"""Optional advanced analytics: 7-day forecast parsing, time-aware Ridge PM2.5 forecast, and z-score anomalies."""
+"""Optional advanced analytics: 7-day forecast parsing, time-aware Ridge PM2.5 forecast, and MAD anomalies."""
 import numpy as np
 import pandas as pd
 
@@ -66,22 +66,55 @@ def _predict_ridge(X, weights, mean, std):
     return Z_aug @ weights
 
 
-def forecast_pm25_next_day(features_df, alpha=5.0, min_rows=20, cities=None):
-    """Time-aware next-day PM2.5 Ridge forecast per city compared against persistence baseline."""
+def _select_alpha(X_train, y_train, candidates=(1.0, 5.0, 20.0, 50.0)):
+    """Select Ridge regularization alpha using a strict chronological sub-split inside train."""
+    if len(X_train) < 15:
+        return candidates[1]
+    val_start = max(int(len(X_train) * 0.8), 10)
+    if val_start >= len(X_train):
+        return candidates[1]
+    sub_X_tr, sub_y_tr = X_train[:val_start], y_train[:val_start]
+    sub_X_va, sub_y_va = X_train[val_start:], y_train[val_start:]
+
+    best_alpha = candidates[1]
+    best_mae = float("inf")
+    for alpha in candidates:
+        w, m, s = _fit_ridge(sub_X_tr, sub_y_tr, alpha=alpha)
+        preds = np.maximum(0.0, _predict_ridge(sub_X_va, w, m, s))
+        mae = float(np.mean(np.abs(sub_y_va - preds)))
+        if mae < best_mae:
+            best_mae = mae
+            best_alpha = alpha
+    return best_alpha
+
+
+def forecast_pm25_next_day(features_df, min_rows=20, cities=None):
+    """Time-aware next-day PM2.5 Ridge forecast per city compared against persistence and 7d baselines."""
     if features_df is None or features_df.empty:
         return pd.DataFrame()
 
     city_lookup = {c["name"]: c for c in (tuple(cities) if cities is not None else load_cities())}
-    feature_cols = ["pm25_mean", "pm25_7d_avg", "temp_mean", "humidity_mean", "wind_max_kmh"]
+    core_cols = ["pm25_mean", "pm25_7d_avg", "temp_mean", "humidity_mean", "wind_max_kmh", "doy_sin", "doy_cos"]
+    optional_cols = ["pressure_mean_hpa", "cloud_cover_mean_pct", "co_mean"]
     outputs = []
 
     for city_name, group in features_df.groupby("city", sort=True):
         g = group.sort_values("date").copy()
+        doy = pd.to_datetime(g["date"]).dt.dayofyear.astype(float)
+        g["doy_sin"] = np.sin(2.0 * np.pi * doy / 365.25)
+        g["doy_cos"] = np.cos(2.0 * np.pi * doy / 365.25)
         g["target_next_pm25"] = g["pm25_mean"].shift(-1)
         g["baseline_pred"] = g["pm25_mean"]
+        g["baseline_7d_pred"] = g["pm25_7d_avg"]
 
-        valid = g.dropna(subset=[*feature_cols, "target_next_pm25"]).copy()
-        latest_row = g.dropna(subset=feature_cols).iloc[-1:] if not g.dropna(subset=feature_cols).empty else None
+        active_cols = list(core_cols)
+        for opt in optional_cols:
+            if opt in g.columns and g[opt].notna().sum() >= min_rows:
+                active_cols.append(opt)
+
+        valid = g.dropna(subset=[*active_cols, "target_next_pm25"]).copy()
+        latest_candidates = g.dropna(subset=active_cols)
+        latest_row = latest_candidates.iloc[-1:] if not latest_candidates.empty else None
         if len(valid) < min_rows or latest_row is None:
             continue
 
@@ -92,25 +125,30 @@ def forecast_pm25_next_day(features_df, alpha=5.0, min_rows=20, cities=None):
         train = valid.iloc[:split_idx]
         test = valid.iloc[split_idx:]
 
-        X_train = train[feature_cols].to_numpy(dtype=float)
+        X_train = train[active_cols].to_numpy(dtype=float)
         y_train = train["target_next_pm25"].to_numpy(dtype=float)
-        X_test = test[feature_cols].to_numpy(dtype=float)
+        X_test = test[active_cols].to_numpy(dtype=float)
         y_test = test["target_next_pm25"].to_numpy(dtype=float)
         baseline_test = test["baseline_pred"].to_numpy(dtype=float)
+        baseline_7d_test = test["baseline_7d_pred"].to_numpy(dtype=float)
 
-        weights, mean, std = _fit_ridge(X_train, y_train, alpha=alpha)
+        chosen_alpha = _select_alpha(X_train, y_train)
+        weights, mean, std = _fit_ridge(X_train, y_train, alpha=chosen_alpha)
         preds_test = np.maximum(0.0, _predict_ridge(X_test, weights, mean, std))
 
         model_mae = float(np.mean(np.abs(y_test - preds_test)))
         model_rmse = float(np.sqrt(np.mean((y_test - preds_test) ** 2)))
         baseline_mae = float(np.mean(np.abs(y_test - baseline_test)))
         baseline_rmse = float(np.sqrt(np.mean((y_test - baseline_test) ** 2)))
+        baseline_7d_mae = float(np.mean(np.abs(y_test - baseline_7d_test)))
 
-        # Refit on all complete labeled rows up to today before forecasting tomorrow (still no leakage).
-        X_all = valid[feature_cols].to_numpy(dtype=float)
+        # Refit on all labeled history up to latest complete day before predicting tomorrow.
+        X_all = valid[active_cols].to_numpy(dtype=float)
         y_all = valid["target_next_pm25"].to_numpy(dtype=float)
-        final_w, final_mean, final_std = _fit_ridge(X_all, y_all, alpha=alpha)
-        next_pred = float(np.maximum(0.0, _predict_ridge(latest_row[feature_cols].to_numpy(dtype=float), final_w, final_mean, final_std)[0]))
+        final_w, final_mean, final_std = _fit_ridge(X_all, y_all, alpha=chosen_alpha)
+        next_pred = float(
+            np.maximum(0.0, _predict_ridge(latest_row[active_cols].to_numpy(dtype=float), final_w, final_mean, final_std)[0])
+        )
 
         last_date = pd.to_datetime(latest_row["date"].iloc[0]).date()
         coords = city_lookup.get(city_name, {})
@@ -124,37 +162,49 @@ def forecast_pm25_next_day(features_df, alpha=5.0, min_rows=20, cities=None):
                 "predicted_pm25": round(next_pred, 2),
                 "persistence_baseline_pm25": round(float(latest_row["pm25_mean"].iloc[0]), 2),
                 "is_forecast": True,
-                "model_name": "ridge_regression_np",
+                "model_name": f"ridge_np_alpha_{int(chosen_alpha)}",
                 "train_rows": int(len(train)),
                 "test_rows": int(len(test)),
                 "model_mae": round(model_mae, 2),
                 "model_rmse": round(model_rmse, 2),
                 "baseline_mae": round(baseline_mae, 2),
                 "baseline_rmse": round(baseline_rmse, 2),
-                "beats_baseline": bool(model_mae < baseline_mae),
+                "baseline_7d_mae": round(baseline_7d_mae, 2),
+                "beats_baseline": bool(model_mae < min(baseline_mae, baseline_7d_mae)),
             }
         )
 
     return pd.DataFrame(outputs)
 
 
-def detect_environmental_anomalies(features_df, z_threshold=2.0, window_days=21):
-    """Detect rolling z-score anomalies across pm25_mean, aqi_max, and temp_max."""
+def detect_environmental_anomalies(features_df, z_threshold=2.5, window_days=21):
+    """Detect robust shifted rolling MAD z-score anomalies across weather & AQ metrics."""
     if features_df is None or features_df.empty:
         return pd.DataFrame()
 
-    monitored_metrics = ("pm25_mean", "aqi_max", "temp_max")
+    scale_floors = {
+        "pm25_mean": 5.0,
+        "aqi_max": 10.0,
+        "temp_max": 1.0,
+        "dust_max": 10.0,
+    }
     anomalies = []
 
     for city_name, group in features_df.groupby("city", sort=True):
         g = group.sort_values("date").copy()
-        for metric in monitored_metrics:
+        for metric, min_scale in scale_floors.items():
+            if metric not in g.columns:
+                continue
             series = pd.to_numeric(g[metric], errors="coerce")
-            # Shift by 1 day so the observation being evaluated does not contaminate its own baseline.
-            roll_mean = series.shift(1).rolling(window_days, min_periods=7).mean()
-            roll_std = series.shift(1).rolling(window_days, min_periods=7).std()
-            valid = series.notna() & roll_mean.notna() & roll_std.notna() & (roll_std > 1e-6)
-            z_scores = (series - roll_mean) / roll_std
+            shifted = series.shift(1)
+            roll_median = shifted.rolling(window_days, min_periods=7).median()
+            roll_mad = shifted.rolling(window_days, min_periods=7).apply(
+                lambda arr: float(np.nanmedian(np.abs(arr - np.nanmedian(arr)))),
+                raw=True,
+            )
+            robust_scale = np.maximum(1.4826 * roll_mad, min_scale)
+            valid = series.notna() & roll_median.notna() & robust_scale.notna()
+            z_scores = (series - roll_median) / robust_scale
 
             flagged = g[valid & (z_scores.abs() >= z_threshold)]
             for idx, row in flagged.iterrows():
@@ -165,8 +215,8 @@ def detect_environmental_anomalies(features_df, z_threshold=2.0, window_days=21)
                         "city": city_name,
                         "metric_name": metric,
                         "observed_value": round(float(series.loc[idx]), 2),
-                        "baseline_mean": round(float(roll_mean.loc[idx]), 2),
-                        "baseline_std": round(float(roll_std.loc[idx]), 2),
+                        "baseline_mean": round(float(roll_median.loc[idx]), 2),
+                        "baseline_std": round(float(robust_scale.loc[idx]), 2),
                         "z_score": round(z_val, 2),
                         "anomaly_direction": "HIGH" if z_val > 0 else "LOW",
                     }
@@ -185,4 +235,8 @@ def detect_environmental_anomalies(features_df, z_threshold=2.0, window_days=21)
                 "anomaly_direction",
             ]
         )
-    return pd.DataFrame(anomalies).sort_values(["date", "city", "metric_name"], ascending=[False, True, True]).reset_index(drop=True)
+    return (
+        pd.DataFrame(anomalies)
+        .sort_values(["date", "city", "metric_name"], ascending=[False, True, True])
+        .reset_index(drop=True)
+    )

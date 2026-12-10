@@ -30,6 +30,9 @@ WEATHER_HOURLY_VARS = (
     "apparent_temperature",
     "precipitation",
     "wind_speed_10m",
+    "surface_pressure",
+    "cloud_cover",
+    "wind_gusts_10m",
 )
 AIR_QUALITY_HOURLY_VARS = (
     "pm10",
@@ -37,6 +40,10 @@ AIR_QUALITY_HOURLY_VARS = (
     "nitrogen_dioxide",
     "ozone",
     "us_aqi",
+    "carbon_monoxide",
+    "sulphur_dioxide",
+    "dust",
+    "uv_index",
 )
 WEATHER_CURRENT_VARS = (
     "temperature_2m",
@@ -44,11 +51,20 @@ WEATHER_CURRENT_VARS = (
     "apparent_temperature",
     "precipitation",
     "wind_speed_10m",
+    "surface_pressure",
+    "cloud_cover",
+    "wind_gusts_10m",
 )
 AIR_QUALITY_CURRENT_VARS = (
     "pm2_5",
     "pm10",
     "us_aqi",
+    "carbon_monoxide",
+    "nitrogen_dioxide",
+    "sulphur_dioxide",
+    "ozone",
+    "dust",
+    "uv_index",
 )
 
 DEFAULT_CITIES = (
@@ -68,11 +84,18 @@ VALID_RANGES = {
     "relative_humidity_2m": (0.0, 100.0),
     "precipitation": (0.0, 500.0),
     "wind_speed_10m": (0.0, 250.0),
+    "surface_pressure": (850.0, 1080.0),
+    "cloud_cover": (0.0, 100.0),
+    "wind_gusts_10m": (0.0, 350.0),
     "pm2_5": (0.0, 2000.0),
     "pm10": (0.0, 3000.0),
     "nitrogen_dioxide": (0.0, 1000.0),
     "ozone": (0.0, 1000.0),
     "us_aqi": (0.0, 1000.0),
+    "carbon_monoxide": (0.0, 50000.0),
+    "sulphur_dioxide": (0.0, 5000.0),
+    "dust": (0.0, 5000.0),
+    "uv_index": (0.0, 20.0),
 }
 
 
@@ -180,6 +203,13 @@ FEATURE_SCHEMA = (
     ("temp_wow_change", "DOUBLE PRECISION"),
     ("pm25_dod_change", "DOUBLE PRECISION"),
     ("pm25_wow_change", "DOUBLE PRECISION"),
+    ("pressure_mean_hpa", "DOUBLE PRECISION"),
+    ("cloud_cover_mean_pct", "DOUBLE PRECISION"),
+    ("wind_gusts_max_kmh", "DOUBLE PRECISION"),
+    ("co_mean", "DOUBLE PRECISION"),
+    ("so2_mean", "DOUBLE PRECISION"),
+    ("dust_max", "DOUBLE PRECISION"),
+    ("uv_index_max", "DOUBLE PRECISION"),
 )
 
 FEATURE_COLUMNS = tuple(name for name, _ in FEATURE_SCHEMA)
@@ -193,21 +223,29 @@ SCORE_COMPONENT_COLUMNS = (
 )
 
 
-def build_feature_create_sql(table_name, primary_key=("date", "city"), extra_columns=()):
-    """Generate a CREATE TABLE IF NOT EXISTS statement from FEATURE_SCHEMA."""
-    all_columns = list(FEATURE_SCHEMA) + list(extra_columns)
-    column_defs = ",\n    ".join(f"{name} {col_type}" for name, col_type in all_columns)
+def build_table_create_sql(table_name, schema, primary_key):
+    """Generate a CREATE TABLE IF NOT EXISTS statement from a (column, type) schema tuple."""
+    column_defs = ",\n    ".join(f"{name} {col_type}" for name, col_type in schema)
     pk_clause = f"PRIMARY KEY ({', '.join(primary_key)})"
     return f"CREATE TABLE IF NOT EXISTS {table_name} (\n    {column_defs},\n    {pk_clause}\n);"
 
 
-def build_feature_alter_statements(table_name, extra_columns=()):
-    """Generate ALTER TABLE ... ADD COLUMN IF NOT EXISTS statements for schema evolution."""
-    all_columns = list(FEATURE_SCHEMA) + list(extra_columns)
+def build_table_alter_statements(table_name, schema):
+    """Generate ALTER TABLE ... ADD COLUMN IF NOT EXISTS statements for safe schema evolution."""
     return [
         f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {name} {col_type};"
-        for name, col_type in all_columns
+        for name, col_type in schema
     ]
+
+
+def build_feature_create_sql(table_name, primary_key=("date", "city"), extra_columns=()):
+    """Generate a CREATE TABLE IF NOT EXISTS statement from FEATURE_SCHEMA."""
+    return build_table_create_sql(table_name, list(FEATURE_SCHEMA) + list(extra_columns), primary_key)
+
+
+def build_feature_alter_statements(table_name, extra_columns=()):
+    """Generate ALTER TABLE ... ADD COLUMN IF NOT EXISTS statements for schema evolution."""
+    return build_table_alter_statements(table_name, list(FEATURE_SCHEMA) + list(extra_columns))
 
 
 def ist_now():
@@ -575,12 +613,16 @@ def synchronize_live_readings(
         is_missing_aq,
         "MISSING_AQ",
         np.where(
-            is_mismatched,
-            "MISMATCHED",
+            is_mismatched & is_stale,
+            "STALE_AND_MISMATCHED",
             np.where(
-                is_stale,
-                "STALE",
-                np.where(merged["timestamp_diff_minutes"] > 0, "AQ_TOLERANCE_LAG", "SYNCED"),
+                is_mismatched,
+                "MISMATCHED",
+                np.where(
+                    is_stale,
+                    "STALE",
+                    np.where(merged["timestamp_diff_minutes"] > 0, "AQ_TOLERANCE_LAG", "SYNCED"),
+                ),
             ),
         ),
     )
@@ -709,6 +751,9 @@ def validate_hourly_dataset(
         out_of_range_count = 0
         out_of_range_cols = []
         for col in value_columns:
+            if col not in city_df.columns:
+                missing_count += total_rows
+                continue
             series = pd.to_numeric(city_df[col], errors="coerce")
             missing_count += int(series.isna().sum())
             if col in VALID_RANGES:
@@ -899,6 +944,21 @@ def _filter_complete_days(hourly_df, today_ist=None):
     return df[df["date"] < cutoff_date]
 
 
+def _mask_out_of_range(df, columns):
+    """Mask out-of-range numeric values to NaN during transformation while leaving raw data intact."""
+    cleaned = df.copy()
+    for col in columns:
+        if col not in cleaned.columns:
+            cleaned[col] = np.nan
+            continue
+        series = pd.to_numeric(cleaned[col], errors="coerce")
+        if col in VALID_RANGES:
+            low, high = VALID_RANGES[col]
+            series = series.where(series.isna() | ((series >= low) & (series <= high)), np.nan)
+        cleaned[col] = series
+    return cleaned
+
+
 def aggregate_daily_weather(weather_hourly_df, today_ist=None):
     """Aggregate complete-day hourly weather rows into one row per (date, city)."""
     if weather_hourly_df.empty:
@@ -906,6 +966,7 @@ def aggregate_daily_weather(weather_hourly_df, today_ist=None):
     complete = _filter_complete_days(weather_hourly_df, today_ist=today_ist)
     if complete.empty:
         raise ValueError("No complete-day weather rows available")
+    complete = _mask_out_of_range(complete, WEATHER_HOURLY_VARS)
     return complete.groupby(["date", "city"], as_index=False).agg(
         temp_mean=("temperature_2m", "mean"),
         temp_max=("temperature_2m", "max"),
@@ -914,6 +975,9 @@ def aggregate_daily_weather(weather_hourly_df, today_ist=None):
         humidity_mean=("relative_humidity_2m", "mean"),
         rain_sum_mm=("precipitation", lambda s: s.sum(min_count=1)),
         wind_max_kmh=("wind_speed_10m", "max"),
+        pressure_mean_hpa=("surface_pressure", "mean"),
+        cloud_cover_mean_pct=("cloud_cover", "mean"),
+        wind_gusts_max_kmh=("wind_gusts_10m", "max"),
         weather_obs_count=("temperature_2m", "count"),
     )
 
@@ -925,12 +989,17 @@ def aggregate_daily_air_quality(air_quality_hourly_df, today_ist=None):
     complete = _filter_complete_days(air_quality_hourly_df, today_ist=today_ist)
     if complete.empty:
         raise ValueError("No complete-day air-quality rows available")
+    complete = _mask_out_of_range(complete, AIR_QUALITY_HOURLY_VARS)
     return complete.groupby(["date", "city"], as_index=False).agg(
         pm25_mean=("pm2_5", "mean"),
         pm10_mean=("pm10", "mean"),
         no2_mean=("nitrogen_dioxide", "mean"),
         ozone_max=("ozone", "max"),
         aqi_max=("us_aqi", "max"),
+        co_mean=("carbon_monoxide", "mean"),
+        so2_mean=("sulphur_dioxide", "mean"),
+        dust_max=("dust", "max"),
+        uv_index_max=("uv_index", "max"),
         aq_obs_count=("us_aqi", "count"),
     )
 
@@ -951,6 +1020,18 @@ def add_feature_flags(merged_df, config=DEFAULT_SCORING_CONFIG, dq_config=DEFAUL
         # Reindex to continuous calendar days so rolling windows and shifts never jump across missing dates.
         cal_df = pd.DataFrame({"date": calendar_dates}).merge(group, on="date", how="left")
         cal_df["city"] = city_name
+
+        for optional_col in (
+            "pressure_mean_hpa",
+            "cloud_cover_mean_pct",
+            "wind_gusts_max_kmh",
+            "co_mean",
+            "so2_mean",
+            "dust_max",
+            "uv_index_max",
+        ):
+            if optional_col not in cal_df.columns:
+                cal_df[optional_col] = np.nan
 
         if "weather_obs_count" not in cal_df.columns:
             cal_df["weather_obs_count"] = np.where(cal_df["temp_mean"].notna(), dq_config.expected_hours_per_day, 0)
@@ -1146,9 +1227,15 @@ def score_city_snapshot(
         scored["score_date"] = scored["date"]
     scored["run_date"] = run_date if run_date is not None else ist_today()
 
+    city_coords = {c["name"]: (c["latitude"], c["longitude"]) for c in load_cities()}
+    scored["latitude"] = scored["city"].map(lambda c: city_coords.get(c, (np.nan, np.nan))[0])
+    scored["longitude"] = scored["city"].map(lambda c: city_coords.get(c, (np.nan, np.nan))[1])
+
     return scored[
         [
             "city",
+            "latitude",
+            "longitude",
             "risk_score",
             "risk_category",
             "score_status",
@@ -1195,6 +1282,104 @@ def score_historical_cities(
     return scored[cols].sort_values(["observation_date", "city"]).reset_index(drop=True)
 
 
+def ensure_city_score_history_schema(postgres_hook):
+    """Safely create or migrate city_score_history without losing existing historical rows."""
+    connection = postgres_hook.get_conn()
+    cursor = connection.cursor()
+    try:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS city_score_history (
+                observation_date DATE NOT NULL,
+                run_date DATE NOT NULL,
+                city TEXT NOT NULL,
+                risk_score INTEGER CHECK (risk_score IS NULL OR risk_score BETWEEN 0 AND 9),
+                risk_category TEXT NOT NULL,
+                score_status TEXT NOT NULL,
+                score_confidence TEXT NOT NULL,
+                data_completeness_pct DOUBLE PRECISION NOT NULL,
+                aqi_points INTEGER NOT NULL,
+                pm25_trend_points INTEGER NOT NULL,
+                heat_points INTEGER NOT NULL,
+                rain_points INTEGER NOT NULL,
+                humidity_points INTEGER NOT NULL,
+                contributing_factors TEXT NOT NULL,
+                PRIMARY KEY (observation_date, city)
+            );
+            """
+        )
+        cursor.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'city_score_history';
+            """
+        )
+        existing_cols = {row[0] for row in cursor.fetchall()}
+
+        if "observation_date" not in existing_cols:
+            cursor.execute("ALTER TABLE city_score_history ADD COLUMN observation_date DATE;")
+            cursor.execute("UPDATE city_score_history SET observation_date = run_date WHERE observation_date IS NULL;")
+            cursor.execute("ALTER TABLE city_score_history ALTER COLUMN observation_date SET NOT NULL;")
+
+        for ddl in (
+            "ALTER TABLE city_score_history DROP CONSTRAINT IF EXISTS city_score_history_risk_score_check;",
+            "ALTER TABLE city_score_history ALTER COLUMN risk_score DROP NOT NULL;",
+            "ALTER TABLE city_score_history ADD CONSTRAINT city_score_history_risk_score_check CHECK (risk_score IS NULL OR risk_score BETWEEN 0 AND 9);",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS risk_category TEXT DEFAULT 'Moderate';",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS score_status TEXT DEFAULT 'OK';",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS score_confidence TEXT DEFAULT 'Medium';",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS data_completeness_pct DOUBLE PRECISION DEFAULT 100.0;",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS contributing_factors TEXT DEFAULT 'Migrated legacy row';",
+        ):
+            cursor.execute(ddl)
+
+        cursor.execute(
+            """
+            SELECT kcu.column_name, tc.constraint_name
+            FROM information_schema.table_constraints AS tc
+            JOIN information_schema.key_column_usage AS kcu
+              ON tc.constraint_name = kcu.constraint_name
+             AND tc.table_schema = kcu.table_schema
+            WHERE tc.table_schema = 'public'
+              AND tc.table_name = 'city_score_history'
+              AND tc.constraint_type = 'PRIMARY KEY'
+            ORDER BY kcu.ordinal_position;
+            """
+        )
+        pk_rows = cursor.fetchall()
+        pk_cols = [r[0] for r in pk_rows]
+        if pk_cols != ["observation_date", "city"]:
+            if pk_rows:
+                constraint_name = pk_rows[0][1]
+                cursor.execute(f'ALTER TABLE city_score_history DROP CONSTRAINT "{constraint_name}";')
+            # Keep the latest run_date per (observation_date, city) if legacy data collided.
+            cursor.execute(
+                """
+                DELETE FROM city_score_history a
+                USING city_score_history b
+                WHERE a.ctid < b.ctid
+                  AND a.observation_date = b.observation_date
+                  AND a.city = b.city;
+                """
+            )
+            cursor.execute("ALTER TABLE city_score_history ADD PRIMARY KEY (observation_date, city);")
+
+        cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_city_score_history_city_date
+                ON city_score_history (city, observation_date DESC);
+            """
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+        connection.close()
+
+
 def compute_kpis_from_frames(
     api_metrics_df,
     dq_reports_df,
@@ -1203,6 +1388,7 @@ def compute_kpis_from_frames(
     live_df,
     run_date=None,
     cities=None,
+    db_duplicate_count=None,
 ):
     """Compute measurable business & technical KPIs from actual pipeline results."""
     ref_date = run_date if run_date is not None else ist_today()
@@ -1216,15 +1402,21 @@ def compute_kpis_from_frames(
 
     if dq_reports_df is not None and not dq_reports_df.empty:
         hourly_completeness = round(float(pd.to_numeric(dq_reports_df["completeness_pct"], errors="coerce").mean()), 2)
-        duplicate_records = int(pd.to_numeric(dq_reports_df["duplicate_records_count"], errors="coerce").fillna(0).sum())
+        dq_dups = int(pd.to_numeric(dq_reports_df["duplicate_records_count"], errors="coerce").fillna(0).sum())
     else:
         hourly_completeness = np.nan
-        duplicate_records = 0
+        dq_dups = 0
+
+    duplicate_records = int(db_duplicate_count) + dq_dups if db_duplicate_count is not None else dq_dups
 
     if scores_df is not None and not scores_df.empty:
         cities_monitored = int(scores_df["city"].nunique())
         cities_monitored_pct = round(cities_monitored / expected_city_count * 100.0, 2) if expected_city_count else 0.0
-        daily_score_coverage = int((scores_df["score_status"] == "OK").sum()) if "score_status" in scores_df.columns else int(scores_df["risk_score"].notna().sum())
+        daily_score_coverage = (
+            int((scores_df["score_status"] == "OK").sum())
+            if "score_status" in scores_df.columns
+            else int(scores_df["risk_score"].notna().sum())
+        )
     else:
         cities_monitored_pct = 0.0
         daily_score_coverage = 0
@@ -1238,8 +1430,14 @@ def compute_kpis_from_frames(
         ts = pd.to_datetime(live_df["observed_at"], utc=True).sort_values().drop_duplicates()
         diffs = ts.diff().dt.total_seconds().dropna() / 60.0
         live_polling_interval = round(float(diffs.median()), 2) if not diffs.empty else np.nan
+        if "is_stale_or_mismatched" in live_df.columns:
+            latest_live = live_df.sort_values("observed_at").groupby("city", as_index=False).last()
+            live_sync_health_pct = round(float((~latest_live["is_stale_or_mismatched"].astype(bool)).mean() * 100.0), 2)
+        else:
+            live_sync_health_pct = np.nan
     else:
         live_polling_interval = np.nan
+        live_sync_health_pct = np.nan
 
     rows = [
         (
@@ -1279,12 +1477,21 @@ def compute_kpis_from_frames(
             "NO_DATA" if pd.isna(live_polling_interval) else ("MET" if live_polling_interval <= 15.0 else "BELOW_TARGET"),
         ),
         (
+            "live_timestamp_sync_health_pct",
+            live_sync_health_pct,
+            95.0,
+            "%",
+            "weather_live_readings",
+            "Percentage of cities with latest live reading neither stale nor mismatched",
+            "NO_DATA" if pd.isna(live_sync_health_pct) else ("MET" if live_sync_health_pct >= 95.0 else "BELOW_TARGET"),
+        ),
+        (
             "duplicate_database_records",
             float(duplicate_records),
             0.0,
             "count",
             "data_quality_reports",
-            "SUM(duplicate_records_count) across raw datasets",
+            "Direct DB duplicate key checks + raw ingestion duplicates detected",
             "MET" if duplicate_records == 0 else "BELOW_TARGET",
         ),
         (
@@ -1302,7 +1509,7 @@ def compute_kpis_from_frames(
             60.0,
             "days",
             "weather_features_final",
-            "COUNT(DISTINCT date) of complete days from 60-day lookback window",
+            "COUNT(DISTINCT date) of complete days from historical lookback window",
             "MET" if historical_days >= 60 else "BELOW_TARGET",
         ),
     ]

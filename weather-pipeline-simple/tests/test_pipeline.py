@@ -146,6 +146,9 @@ class PipelineUtilsTests(unittest.TestCase):
                     "apparent_temperature": [21.0, 23.0, 26.0],
                     "precipitation": [0.0, 1.5, 0.0],
                     "wind_speed_10m": [5.0, 6.0, 7.0],
+                    "surface_pressure": [1012.0, 1011.5, 1011.0],
+                    "cloud_cover": [10.0, 20.0, 30.0],
+                    "wind_gusts_10m": [12.0, 14.0, 16.0],
                 },
             }
             for idx, city in enumerate(CITIES)
@@ -171,10 +174,7 @@ class PipelineUtilsTests(unittest.TestCase):
                 "hourly": {
                     "time": ["2026-12-10T08:00", "2026-12-10T09:00"],
                     "pm10": [10.0],
-                    "pm2_5": [5.0, 6.0],
-                    "nitrogen_dioxide": [12.0, 13.0],
-                    "ozone": [30.0, 31.0],
-                    "us_aqi": [50.0, 55.0],
+                    **{col: [5.0, 6.0] for col in AIR_QUALITY_HOURLY_VARS if col != "pm10"},
                 }
             }
             for _ in range(8)
@@ -197,6 +197,9 @@ class PipelineUtilsTests(unittest.TestCase):
                         "apparent_temperature": 26.0,
                         "precipitation": 0.0,
                         "wind_speed_10m": 8.0,
+                        "surface_pressure": 1012.0,
+                        "cloud_cover": 20.0,
+                        "wind_gusts_10m": 15.0,
                     }
                 )
         # Inject duplicate, out-of-range temperature, and future timestamp for Delhi.
@@ -211,6 +214,9 @@ class PipelineUtilsTests(unittest.TestCase):
                 "apparent_temperature": 29.0,
                 "precipitation": 0.0,
                 "wind_speed_10m": 10.0,
+                "surface_pressure": 1011.0,
+                "cloud_cover": 25.0,
+                "wind_gusts_10m": 18.0,
             }
         )
         raw_df = pd.DataFrame(rows)
@@ -276,7 +282,7 @@ class PipelineUtilsTests(unittest.TestCase):
         ).set_index("city")
         self.assertEqual(synced.loc["Delhi", "sync_status"], "AQ_TOLERANCE_LAG")
         self.assertFalse(synced.loc["Delhi", "is_stale_or_mismatched"])
-        self.assertEqual(synced.loc["Mumbai", "sync_status"], "MISMATCHED")
+        self.assertEqual(synced.loc["Mumbai", "sync_status"], "STALE_AND_MISMATCHED")
         self.assertTrue(synced.loc["Mumbai", "is_stale_or_mismatched"])
         self.assertEqual(synced.loc["Pune", "sync_status"], "STALE")
         self.assertTrue(synced.loc["Pune", "is_stale_or_mismatched"])
@@ -328,11 +334,14 @@ class PipelineUtilsTests(unittest.TestCase):
                     {
                         "observed_at": ts,
                         "city": "Delhi",
-                        "temperature_2m": 32.0 if is_last_complete else 30.0,
+                        "temperature_2m": 999.0 if (is_last_complete and hour == 0) else (32.0 if is_last_complete else 30.0),
                         "relative_humidity_2m": 80.0 if is_last_complete else 50.0,
                         "apparent_temperature": 40.0 if is_last_complete else 35.0,
                         "precipitation": 1.0 if is_last_complete else 0.0,
                         "wind_speed_10m": 12.0,
+                        "surface_pressure": 1012.0,
+                        "cloud_cover": 30.0,
+                        "wind_gusts_10m": 20.0,
                     }
                 )
                 aq_rows.append(
@@ -344,6 +353,10 @@ class PipelineUtilsTests(unittest.TestCase):
                         "nitrogen_dioxide": 25.0,
                         "ozone": 45.0,
                         "us_aqi": 155.0,
+                        "carbon_monoxide": 500.0,
+                        "sulphur_dioxide": 12.0,
+                        "dust": 40.0,
+                        "uv_index": 5.0,
                     }
                 )
 
@@ -361,8 +374,12 @@ class PipelineUtilsTests(unittest.TestCase):
         self.assertEqual(latest["rain_flag"], 1)
         self.assertEqual(latest["humid_flag"], 1)
         self.assertEqual(latest["pm25_rising_flag"], 1)
-        self.assertEqual(latest["data_completeness_pct"], 100.0)
+        # Out-of-range 999.0 C at hour 0 is masked to NaN during transformation, leaving 23 valid hours.
+        self.assertEqual(latest["weather_obs_count"], 23)
+        self.assertLessEqual(latest["temp_max"], 32.0)
+        self.assertAlmostEqual(latest["data_completeness_pct"], round(23 / 24 * 100.0, 2))
         self.assertAlmostEqual(latest["temp_dod_change"], 2.0)
+        self.assertAlmostEqual(latest["dust_max"], 40.0)
 
         # Verify genuine zero rain vs unavailable rain.
         merged_missing = pd.DataFrame(
@@ -504,17 +521,26 @@ class PipelineUtilsTests(unittest.TestCase):
                     datetime(2026, 12, 10, 10, 0, tzinfo=IST),
                     datetime(2026, 12, 10, 10, 15, tzinfo=IST),
                     datetime(2026, 12, 10, 10, 30, tzinfo=IST),
-                ]
+                ],
+                "city": ["Delhi", "Delhi", "Delhi"],
+                "is_stale_or_mismatched": [False, False, False],
             }
         )
         kpis = compute_kpis_from_frames(
-            api_df, dq_df, features_df, scores_df, live_df, run_date=date(2026, 12, 10)
+            api_df,
+            dq_df,
+            features_df,
+            scores_df,
+            live_df,
+            run_date=date(2026, 12, 10),
+            db_duplicate_count=0,
         ).set_index("kpi_name")
         self.assertEqual(kpis.loc["api_ingestion_success_rate_pct", "actual_value"], 75.0)
         self.assertEqual(kpis.loc["api_ingestion_success_rate_pct", "kpi_status"], "BELOW_TARGET")
         self.assertEqual(kpis.loc["hourly_data_completeness_pct", "kpi_status"], "MET")
         self.assertEqual(kpis.loc["cities_monitored_pct", "actual_value"], 100.0)
         self.assertEqual(kpis.loc["live_polling_interval_minutes", "actual_value"], 15.0)
+        self.assertEqual(kpis.loc["live_timestamp_sync_health_pct", "actual_value"], 100.0)
         self.assertEqual(kpis.loc["duplicate_database_records", "actual_value"], 0.0)
         self.assertEqual(kpis.loc["historical_data_coverage_days", "kpi_status"], "MET")
 
@@ -542,8 +568,9 @@ class PipelineUtilsTests(unittest.TestCase):
 
         fake_field_ids = {pair: idx + 1 for idx, pair in enumerate(REQUIRED_FIELDS)}
         cards = card_definitions(1, fake_field_ids)
-        # 8 KPI cards + 12 analytical visualisations + 3 DQ/KPI/sync cards = 23 cards.
-        self.assertEqual(len(cards), 23)
+        # 8 KPI cards + 12 core charts + 3 DQ cards + 1 Geo Map + 3 Analytics cards = 27 cards.
+        self.assertEqual(len(cards), 27)
+        self.assertTrue(any(card["display"] == "map" for card in cards))
         param_ids = {p["id"] for p in dashboard_parameters()}
         self.assertEqual(param_ids, {"city-param", "date-param", "risk-cat-param", "aqi-cat-param"})
         for card in cards:
@@ -604,6 +631,73 @@ class PipelineUtilsTests(unittest.TestCase):
         anomalies = detect_environmental_anomalies(hist_df)
         self.assertFalse(anomalies.empty)
         self.assertIn("pm25_mean", set(anomalies["metric_name"]))
+
+    def test_end_to_end_pipeline_integration_flow(self):
+        now_ist = datetime(2026, 12, 10, 12, 0, tzinfo=IST)
+        today_ist = now_ist.date()
+        start = datetime(2026, 11, 10, 0, 0, tzinfo=IST)
+        hours = int((now_ist - start).total_seconds() // 3600) + 2
+        times = [(start + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(hours)]
+
+        weather_payload = [
+            {
+                "hourly": {
+                    "time": times,
+                    "temperature_2m": [24.0 + (idx * 0.8) + (h % 24) * 0.2 for h in range(hours)],
+                    "relative_humidity_2m": [60.0 + idx for h in range(hours)],
+                    "apparent_temperature": [25.0 + idx for h in range(hours)],
+                    "precipitation": [0.0 for _ in range(hours)],
+                    "wind_speed_10m": [9.0 + (h % 5) for h in range(hours)],
+                    "surface_pressure": [1013.0 for _ in range(hours)],
+                    "cloud_cover": [25.0 for _ in range(hours)],
+                    "wind_gusts_10m": [16.0 for _ in range(hours)],
+                }
+            }
+            for idx, _ in enumerate(CITIES)
+        ]
+        aq_payload = [
+            {
+                "hourly": {
+                    "time": times,
+                    "pm10": [60.0 + idx * 10 for _ in range(hours)],
+                    "pm2_5": [30.0 + idx * 8 + (15.0 if h > hours - 168 else 0.0) for h in range(hours)],
+                    "nitrogen_dioxide": [20.0 for _ in range(hours)],
+                    "ozone": [35.0 for _ in range(hours)],
+                    "us_aqi": [60.0 + idx * 25 for _ in range(hours)],
+                    "carbon_monoxide": [450.0 for _ in range(hours)],
+                    "sulphur_dioxide": [10.0 for _ in range(hours)],
+                    "dust": [30.0 for _ in range(hours)],
+                    "uv_index": [4.0 for _ in range(hours)],
+                }
+            }
+            for idx, _ in enumerate(CITIES)
+        ]
+
+        w_df = parse_open_meteo_response(weather_payload, WEATHER_HOURLY_VARS, mode="hourly", now_ist=now_ist)
+        aq_df = parse_open_meteo_response(aq_payload, AIR_QUALITY_HOURLY_VARS, mode="hourly", now_ist=now_ist)
+        w_df, w_dups = deduplicate_hourly_frame(w_df)
+        aq_df, aq_dups = deduplicate_hourly_frame(aq_df)
+        self.assertEqual(w_dups + aq_dups, 0)
+
+        w_rep, w_sum = validate_hourly_dataset(w_df, "weather_raw_hourly", WEATHER_HOURLY_VARS, now_ist=now_ist, today_ist=today_ist)
+        aq_rep, aq_sum = validate_hourly_dataset(aq_df, "air_quality_raw_hourly", AIR_QUALITY_HOURLY_VARS, now_ist=now_ist, today_ist=today_ist)
+        self.assertEqual(w_sum["quality_status"], "PASS")
+        self.assertEqual(aq_sum["quality_status"], "PASS")
+
+        features = build_daily_features(w_df, aq_df, today_ist=today_ist)
+        latest = features.sort_values("date").groupby("city", as_index=False).last()
+        scores = score_city_snapshot(latest, run_date=today_ist)
+        history = score_historical_cities(features, run_date=today_ist)
+        self.assertEqual(len(scores), 8)
+        self.assertEqual(len(history), len(features))
+
+        ml_preds = forecast_pm25_next_day(features)
+        self.assertEqual(len(ml_preds), 8)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("file_store.DATA_DIR", tmpdir):
+                csv_file = save_dataframe(scores, "scores/e2e_scores.csv")
+                self.assertTrue(Path(csv_file).exists())
 
 
 class DagStructureTests(unittest.TestCase):
