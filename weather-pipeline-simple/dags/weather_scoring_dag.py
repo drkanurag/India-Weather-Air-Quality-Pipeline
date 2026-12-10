@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta
+import logging
 
+import pandas as pd
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
@@ -9,15 +11,20 @@ from pipeline_utils import (
     SCORE_COMPONENT_COLUMNS,
     build_feature_alter_statements,
     build_feature_create_sql,
+    compute_kpis_from_frames,
     dataframe_records,
     ist_today,
     replace_table,
     run_sql_statements,
     save_dataframe,
     score_city_snapshot,
+    score_historical_cities,
+    send_pipeline_alert,
     upsert_table,
 )
 
+
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_ARGS = {
     "owner": "airflow",
@@ -25,6 +32,48 @@ DEFAULT_ARGS = {
     "retry_delay": timedelta(minutes=5),
     "email_on_failure": False,
 }
+
+DASHBOARD_EXTRA_COLUMNS = (
+    ("risk_score", "INTEGER"),
+    ("risk_category", "TEXT"),
+    ("score_status", "TEXT"),
+    ("score_confidence", "TEXT"),
+    ("contributing_factors", "TEXT"),
+)
+
+CITY_SCORE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS city_risk_scores (
+    city TEXT PRIMARY KEY,
+    risk_score INTEGER CHECK (risk_score IS NULL OR risk_score BETWEEN 0 AND 9),
+    risk_category TEXT NOT NULL,
+    score_status TEXT NOT NULL,
+    score_confidence TEXT NOT NULL,
+    data_completeness_pct DOUBLE PRECISION NOT NULL,
+    aqi_points INTEGER NOT NULL,
+    pm25_trend_points INTEGER NOT NULL,
+    heat_points INTEGER NOT NULL,
+    rain_points INTEGER NOT NULL,
+    humidity_points INTEGER NOT NULL,
+    contributing_factors TEXT NOT NULL,
+    aqi_max DOUBLE PRECISION,
+    pm25_mean DOUBLE PRECISION,
+    apparent_temp_max DOUBLE PRECISION,
+    rain_sum_mm DOUBLE PRECISION,
+    score_date DATE NOT NULL,
+    run_date DATE NOT NULL
+);
+TRUNCATE TABLE city_risk_scores;
+ALTER TABLE city_risk_scores DROP CONSTRAINT IF EXISTS city_risk_scores_risk_score_check;
+ALTER TABLE city_risk_scores ALTER COLUMN risk_score DROP NOT NULL;
+ALTER TABLE city_risk_scores ADD CONSTRAINT city_risk_scores_risk_score_check
+    CHECK (risk_score IS NULL OR risk_score BETWEEN 0 AND 9);
+ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS risk_category TEXT;
+ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS score_status TEXT;
+ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS score_confidence TEXT;
+ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS data_completeness_pct DOUBLE PRECISION;
+ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS contributing_factors TEXT;
+ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS run_date DATE;
+"""
 
 
 def score_latest_rows():
@@ -37,52 +86,67 @@ def score_latest_rows():
         """
     )
     scores = score_city_snapshot(latest)
-
+    cols = [
+        "city",
+        "risk_score",
+        "risk_category",
+        "score_status",
+        "score_confidence",
+        "data_completeness_pct",
+        *SCORE_COMPONENT_COLUMNS,
+        "contributing_factors",
+        "aqi_max",
+        "pm25_mean",
+        "apparent_temp_max",
+        "rain_sum_mm",
+        "score_date",
+        "run_date",
+    ]
     replace_table(
         postgres,
-        """
-        CREATE TABLE IF NOT EXISTS city_risk_scores (
-            city TEXT PRIMARY KEY,
-            risk_score INTEGER NOT NULL CHECK (risk_score BETWEEN 0 AND 9),
-            aqi_points INTEGER NOT NULL,
-            pm25_trend_points INTEGER NOT NULL,
-            heat_points INTEGER NOT NULL,
-            rain_points INTEGER NOT NULL,
-            humidity_points INTEGER NOT NULL,
-            aqi_max DOUBLE PRECISION,
-            pm25_mean DOUBLE PRECISION,
-            apparent_temp_max DOUBLE PRECISION,
-            rain_sum_mm DOUBLE PRECISION,
-            score_date DATE NOT NULL
-        );
-        TRUNCATE TABLE city_risk_scores;
-        """,
-        """
-        INSERT INTO city_risk_scores
-            (city, risk_score, aqi_points, pm25_trend_points, heat_points,
-             rain_points, humidity_points, aqi_max, pm25_mean,
-             apparent_temp_max, rain_sum_mm, score_date)
-        VALUES %s
-        """,
-        dataframe_records(scores),
+        CITY_SCORE_SCHEMA_SQL,
+        f"INSERT INTO city_risk_scores ({', '.join(cols)}) VALUES %s",
+        dataframe_records(scores[cols]),
     )
+
+    severe_cities = scores[scores["risk_category"] == "Severe"]["city"].tolist()
+    if severe_cities:
+        send_pipeline_alert(
+            subject="[Educational Environmental Alert] Severe Risk Score Detected",
+            html_content=(
+                f"<p>Educational environmental risk indicator reached Severe (7-9) for: "
+                f"<b>{', '.join(severe_cities)}</b>. Not medical or official public health advice.</p>"
+            ),
+        )
+    LOGGER.info("Scored latest city rows=%s severe=%s", len(scores), severe_cities)
 
 
 def build_latest_snapshot():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    extra_cols = (("risk_score", "INTEGER NOT NULL"),)
-    target_cols = ", ".join([*FEATURE_COLUMNS, "risk_score"])
-    select_cols = ", ".join([*(f"f.{col}" for col in FEATURE_COLUMNS), "s.risk_score"])
+    target_cols = ", ".join([*FEATURE_COLUMNS, *(name for name, _ in DASHBOARD_EXTRA_COLUMNS)])
+    select_cols = ", ".join(
+        [
+            *(f"f.{col}" for col in FEATURE_COLUMNS),
+            "s.risk_score",
+            "s.risk_category",
+            "s.score_status",
+            "s.score_confidence",
+            "s.contributing_factors",
+        ]
+    )
     run_sql_statements(
         postgres,
         [
             build_feature_create_sql(
                 "weather_dashboard_latest",
                 primary_key=("city",),
-                extra_columns=extra_cols,
+                extra_columns=DASHBOARD_EXTRA_COLUMNS,
             ),
             "TRUNCATE TABLE weather_dashboard_latest",
-            *build_feature_alter_statements("weather_dashboard_latest", extra_columns=extra_cols),
+            "ALTER TABLE weather_dashboard_latest ALTER COLUMN risk_score DROP NOT NULL",
+            *build_feature_alter_statements(
+                "weather_dashboard_latest", extra_columns=DASHBOARD_EXTRA_COLUMNS
+            ),
             f"""
             INSERT INTO weather_dashboard_latest ({target_cols})
             SELECT DISTINCT ON (f.city) {select_cols}
@@ -94,7 +158,7 @@ def build_latest_snapshot():
     )
 
     snapshot = postgres.get_pandas_df(
-        "SELECT * FROM weather_dashboard_latest ORDER BY risk_score DESC, city"
+        "SELECT * FROM weather_dashboard_latest ORDER BY risk_score DESC NULLS LAST, city"
     )
     if snapshot.empty:
         raise ValueError("No rows available for weather_dashboard_latest")
@@ -102,24 +166,25 @@ def build_latest_snapshot():
 
 def build_top_risk_cities():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    extra_cols = (("risk_score", "INTEGER NOT NULL"),)
-    target_cols = ", ".join([*FEATURE_COLUMNS, "risk_score"])
+    target_cols = ", ".join([*FEATURE_COLUMNS, *(name for name, _ in DASHBOARD_EXTRA_COLUMNS)])
     run_sql_statements(
         postgres,
         [
             build_feature_create_sql(
                 "weather_dashboard_top_risk_cities",
                 primary_key=("city",),
-                extra_columns=extra_cols,
+                extra_columns=DASHBOARD_EXTRA_COLUMNS,
             ),
             "TRUNCATE TABLE weather_dashboard_top_risk_cities",
+            "ALTER TABLE weather_dashboard_top_risk_cities ALTER COLUMN risk_score DROP NOT NULL",
             *build_feature_alter_statements(
-                "weather_dashboard_top_risk_cities", extra_columns=extra_cols
+                "weather_dashboard_top_risk_cities", extra_columns=DASHBOARD_EXTRA_COLUMNS
             ),
             f"""
             INSERT INTO weather_dashboard_top_risk_cities ({target_cols})
             SELECT {target_cols} FROM weather_dashboard_latest
-            ORDER BY risk_score DESC, city
+            WHERE score_status = 'OK'
+            ORDER BY risk_score DESC, aqi_max DESC NULLS LAST, city
             LIMIT 5
             """,
         ],
@@ -128,70 +193,162 @@ def build_top_risk_cities():
 
 def append_score_history():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    run_date = ist_today()
-    scores = postgres.get_pandas_df(
-        f"""
-        SELECT city, risk_score, {', '.join(SCORE_COMPONENT_COLUMNS)}
-        FROM city_risk_scores
-        ORDER BY city
-        """
+    features = postgres.get_pandas_df(
+        "SELECT * FROM weather_features_final ORDER BY city, date"
     )
-    if scores.empty:
-        raise ValueError("No rows found in city_risk_scores for history append")
+    history_df = score_historical_cities(features)
+    if history_df.empty:
+        raise ValueError("No historical feature rows found for city_score_history")
 
-    scores.insert(0, "run_date", run_date)
+    cols = [
+        "observation_date",
+        "run_date",
+        "city",
+        "risk_score",
+        "risk_category",
+        "score_status",
+        "score_confidence",
+        "data_completeness_pct",
+        *SCORE_COMPONENT_COLUMNS,
+        "contributing_factors",
+    ]
     upsert_table(
         postgres,
         """
         CREATE TABLE IF NOT EXISTS city_score_history (
+            observation_date DATE NOT NULL,
             run_date DATE NOT NULL,
             city TEXT NOT NULL,
-            risk_score INTEGER NOT NULL CHECK (risk_score BETWEEN 0 AND 9),
+            risk_score INTEGER CHECK (risk_score IS NULL OR risk_score BETWEEN 0 AND 9),
+            risk_category TEXT NOT NULL,
+            score_status TEXT NOT NULL,
+            score_confidence TEXT NOT NULL,
+            data_completeness_pct DOUBLE PRECISION NOT NULL,
             aqi_points INTEGER NOT NULL,
             pm25_trend_points INTEGER NOT NULL,
             heat_points INTEGER NOT NULL,
             rain_points INTEGER NOT NULL,
             humidity_points INTEGER NOT NULL,
-            PRIMARY KEY (run_date, city)
+            contributing_factors TEXT NOT NULL,
+            PRIMARY KEY (observation_date, city)
         );
         CREATE INDEX IF NOT EXISTS idx_city_score_history_city_date
-            ON city_score_history (city, run_date DESC);
+            ON city_score_history (city, observation_date DESC);
         """,
-        """
-        INSERT INTO city_score_history
-            (run_date, city, risk_score, aqi_points, pm25_trend_points,
-             heat_points, rain_points, humidity_points)
+        f"""
+        INSERT INTO city_score_history ({', '.join(cols)})
         VALUES %s
-        ON CONFLICT (run_date, city) DO UPDATE SET
+        ON CONFLICT (observation_date, city) DO UPDATE SET
+            run_date = EXCLUDED.run_date,
             risk_score = EXCLUDED.risk_score,
+            risk_category = EXCLUDED.risk_category,
+            score_status = EXCLUDED.score_status,
+            score_confidence = EXCLUDED.score_confidence,
+            data_completeness_pct = EXCLUDED.data_completeness_pct,
             aqi_points = EXCLUDED.aqi_points,
             pm25_trend_points = EXCLUDED.pm25_trend_points,
             heat_points = EXCLUDED.heat_points,
             rain_points = EXCLUDED.rain_points,
-            humidity_points = EXCLUDED.humidity_points
+            humidity_points = EXCLUDED.humidity_points,
+            contributing_factors = EXCLUDED.contributing_factors
         """,
-        dataframe_records(scores),
+        dataframe_records(history_df[cols]),
     )
+    LOGGER.info("Upserted historical risk scores rows=%s", len(history_df))
+
+
+def compute_pipeline_kpis():
+    postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+    today = ist_today()
+
+    def _safe_query(sql):
+        try:
+            return postgres.get_pandas_df(sql)
+        except Exception as exc:
+            LOGGER.warning("KPI query fallback to empty DataFrame (%s): %s", sql[:40], exc)
+            return pd.DataFrame()
+
+    api_df = _safe_query("SELECT success FROM pipeline_api_metrics WHERE recorded_at >= NOW() - INTERVAL '7 days'")
+    dq_df = _safe_query(f"SELECT completeness_pct, duplicate_records_count FROM data_quality_reports WHERE report_date = '{today.isoformat()}'::date")
+    if dq_df.empty:
+        dq_df = _safe_query("SELECT completeness_pct, duplicate_records_count FROM data_quality_reports ORDER BY report_date DESC LIMIT 16")
+    features_df = _safe_query("SELECT date, city FROM weather_features_final")
+    scores_df = _safe_query("SELECT city, risk_score, score_status FROM city_risk_scores")
+    live_df = _safe_query("SELECT observed_at FROM weather_live_readings WHERE observed_at >= NOW() - INTERVAL '24 hours'")
+
+    kpi_df = compute_kpis_from_frames(
+        api_df, dq_df, features_df, scores_df, live_df, run_date=today
+    )
+    cols = [
+        "run_date",
+        "kpi_name",
+        "actual_value",
+        "target_value",
+        "unit",
+        "source_table",
+        "formula",
+        "kpi_status",
+    ]
+    upsert_table(
+        postgres,
+        """
+        CREATE TABLE IF NOT EXISTS pipeline_kpi_metrics (
+            run_date DATE NOT NULL,
+            kpi_name TEXT NOT NULL,
+            actual_value DOUBLE PRECISION,
+            target_value DOUBLE PRECISION NOT NULL,
+            unit TEXT NOT NULL,
+            source_table TEXT NOT NULL,
+            formula TEXT NOT NULL,
+            kpi_status TEXT NOT NULL,
+            PRIMARY KEY (run_date, kpi_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_pipeline_kpi_metrics_date
+            ON pipeline_kpi_metrics (run_date DESC);
+        """,
+        f"""
+        INSERT INTO pipeline_kpi_metrics ({', '.join(cols)})
+        VALUES %s
+        ON CONFLICT (run_date, kpi_name) DO UPDATE SET
+            actual_value = EXCLUDED.actual_value,
+            target_value = EXCLUDED.target_value,
+            unit = EXCLUDED.unit,
+            source_table = EXCLUDED.source_table,
+            formula = EXCLUDED.formula,
+            kpi_status = EXCLUDED.kpi_status
+        """,
+        dataframe_records(kpi_df[cols]),
+    )
+    LOGGER.info("Recorded %s KPI metrics for run_date=%s", len(kpi_df), today)
 
 
 def load_and_export():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     today = ist_today()
     scores = postgres.get_pandas_df(
-        "SELECT * FROM city_risk_scores ORDER BY risk_score DESC, city"
+        "SELECT * FROM city_risk_scores ORDER BY risk_score DESC NULLS LAST, city"
     )
     latest = postgres.get_pandas_df(
-        "SELECT * FROM weather_dashboard_latest ORDER BY risk_score DESC, city"
+        "SELECT * FROM weather_dashboard_latest ORDER BY risk_score DESC NULLS LAST, city"
     )
     top_risk = postgres.get_pandas_df(
-        "SELECT * FROM weather_dashboard_top_risk_cities ORDER BY risk_score DESC, city"
+        "SELECT * FROM weather_dashboard_top_risk_cities ORDER BY risk_score DESC NULLS LAST, city"
     )
-    if scores.empty or latest.empty or top_risk.empty:
-        raise ValueError("Scoring or dashboard tables are empty; check upstream tasks")
+    history = postgres.get_pandas_df(
+        "SELECT * FROM city_score_history ORDER BY observation_date DESC, city"
+    )
+    kpis = postgres.get_pandas_df(
+        f"SELECT * FROM pipeline_kpi_metrics WHERE run_date = '{today.isoformat()}'::date ORDER BY kpi_name"
+    )
+    if scores.empty or latest.empty or history.empty or kpis.empty:
+        raise ValueError("Scoring, history, or KPI tables are empty; check upstream tasks")
 
     save_dataframe(scores, f"scores/city_scores_{today}.csv")
+    save_dataframe(history, f"scores/city_score_history_{today}.csv")
     save_dataframe(latest, f"dashboard/weather_dashboard_latest_{today}.csv")
-    save_dataframe(top_risk, f"dashboard/weather_dashboard_top_risk_{today}.csv")
+    if not top_risk.empty:
+        save_dataframe(top_risk, f"dashboard/weather_dashboard_top_risk_{today}.csv")
+    save_dataframe(kpis, f"kpis/pipeline_kpis_{today}.csv")
 
 
 with DAG(
@@ -201,7 +358,7 @@ with DAG(
     schedule_interval=None,
     catchup=False,
     max_active_runs=1,
-    tags=["weather", "air-quality", "scoring", "dashboard"],
+    tags=["weather", "air-quality", "scoring", "dashboard", "kpis"],
 ) as dag:
     score_task = PythonOperator(
         task_id="score_latest_rows",
@@ -219,9 +376,13 @@ with DAG(
         task_id="append_score_history",
         python_callable=append_score_history,
     )
+    kpis_task = PythonOperator(
+        task_id="compute_pipeline_kpis",
+        python_callable=compute_pipeline_kpis,
+    )
     export_task = PythonOperator(
         task_id="load_and_export",
         python_callable=load_and_export,
     )
 
-    score_task >> latest_task >> top_risk_task >> history_task >> export_task
+    score_task >> latest_task >> top_risk_task >> history_task >> kpis_task >> export_task
