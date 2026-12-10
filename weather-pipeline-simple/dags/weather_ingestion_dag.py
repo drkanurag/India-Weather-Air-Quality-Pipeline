@@ -15,6 +15,7 @@ from pipeline_utils import (
     build_table_create_sql,
     dataframe_records,
     deduplicate_hourly_frame,
+    ensure_readonly_analytics_role,
     fetch_open_meteo_with_metrics,
     ist_today,
     parse_open_meteo_response,
@@ -89,6 +90,7 @@ def fetch_weather_hourly():
 
     dataframe = parse_open_meteo_response(payload, WEATHER_HOURLY_VARS, mode="hourly")
     dataframe, dup_count = deduplicate_hourly_frame(dataframe)
+    metric["duplicates_detected"] = int(dup_count)
     if dataframe.empty:
         raise ValueError("Open-Meteo returned no hourly weather rows")
     csv_path = save_dataframe(dataframe, f"raw/weather_raw_{today}.csv")
@@ -127,6 +129,7 @@ def fetch_air_quality_hourly():
 
     dataframe = parse_open_meteo_response(payload, AIR_QUALITY_HOURLY_VARS, mode="hourly")
     dataframe, dup_count = deduplicate_hourly_frame(dataframe)
+    metric["duplicates_detected"] = int(dup_count)
     if dataframe.empty:
         raise ValueError("Open-Meteo returned no hourly air-quality rows")
     csv_path = save_dataframe(dataframe, f"raw/airquality_raw_{today}.csv")
@@ -192,13 +195,18 @@ def load_to_postgres(**context):
         dataframe_records(aq_df[aq_cols]),
     )
 
-    record_api_metrics(postgres, [weather_meta["metric"], aq_meta["metric"]])
+    w_metric = dict(weather_meta["metric"])
+    w_metric["duplicates_detected"] = int(weather_meta.get("duplicates", 0)) + int(weather_dups)
+    aq_metric = dict(aq_meta["metric"])
+    aq_metric["duplicates_detected"] = int(aq_meta.get("duplicates", 0)) + int(aq_dups)
+    record_api_metrics(postgres, [w_metric, aq_metric])
+    ensure_readonly_analytics_role(postgres)
     LOGGER.info(
         "Upserted raw tables weather_rows=%s (dups=%s) aq_rows=%s (dups=%s)",
         len(weather_df),
-        weather_dups + int(weather_meta.get("duplicates", 0)),
+        w_metric["duplicates_detected"],
         len(aq_df),
-        aq_dups + int(aq_meta.get("duplicates", 0)),
+        aq_metric["duplicates_detected"],
     )
 
 

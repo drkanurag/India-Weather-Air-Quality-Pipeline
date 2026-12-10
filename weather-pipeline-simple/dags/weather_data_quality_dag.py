@@ -37,13 +37,36 @@ DQ_REPORT_COLS = [
     "expected_complete_day_rows",
     "completeness_pct",
     "missing_values_count",
+    "missing_dates_count",
+    "missing_observations_count",
     "duplicate_records_count",
+    "ingestion_duplicates_detected",
     "out_of_range_count",
     "invalid_timestamp_count",
     "future_timestamp_count",
     "quality_status",
     "notes",
 ]
+
+
+def _latest_ingestion_duplicates(postgres, api_dataset_name):
+    try:
+        df = postgres.get_pandas_df(
+            """
+            SELECT COALESCE(duplicates_detected, 0) AS duplicates_detected
+            FROM pipeline_api_metrics
+            WHERE dataset_name = %s
+              AND success = TRUE
+            ORDER BY recorded_at DESC
+            LIMIT 1
+            """,
+            parameters=(api_dataset_name,),
+        )
+        if df.empty:
+            return 0
+        return int(df["duplicates_detected"].iloc[0] or 0)
+    except Exception:
+        return 0
 
 
 def _stage_dq_table(postgres, staging_table, report_df):
@@ -61,7 +84,10 @@ def _stage_dq_table(postgres, staging_table, report_df):
             expected_complete_day_rows INTEGER NOT NULL,
             completeness_pct DOUBLE PRECISION NOT NULL,
             missing_values_count INTEGER NOT NULL,
+            missing_dates_count INTEGER NOT NULL DEFAULT 0,
+            missing_observations_count INTEGER NOT NULL DEFAULT 0,
             duplicate_records_count INTEGER NOT NULL,
+            ingestion_duplicates_detected INTEGER NOT NULL DEFAULT 0,
             out_of_range_count INTEGER NOT NULL,
             invalid_timestamp_count INTEGER NOT NULL,
             future_timestamp_count INTEGER NOT NULL,
@@ -79,10 +105,12 @@ def validate_weather_quality():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     cols = ", ".join(["observed_at", "city", *WEATHER_HOURLY_VARS])
     df = postgres.get_pandas_df(f"SELECT {cols} FROM weather_raw_hourly")
+    ingestion_dups = _latest_ingestion_duplicates(postgres, "weather_hourly")
     report_df, summary = validate_hourly_dataset(
         df,
         dataset_name="weather_raw_hourly",
         value_columns=WEATHER_HOURLY_VARS,
+        ingestion_duplicates_detected=ingestion_dups,
     )
     _stage_dq_table(postgres, "staging.dq_weather_report", report_df)
     LOGGER.info("Weather DQ summary: %s", summary)
@@ -93,10 +121,12 @@ def validate_air_quality():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     cols = ", ".join(["observed_at", "city", *AIR_QUALITY_HOURLY_VARS])
     df = postgres.get_pandas_df(f"SELECT {cols} FROM air_quality_raw_hourly")
+    ingestion_dups = _latest_ingestion_duplicates(postgres, "air_quality_hourly")
     report_df, summary = validate_hourly_dataset(
         df,
         dataset_name="air_quality_raw_hourly",
         value_columns=AIR_QUALITY_HOURLY_VARS,
+        ingestion_duplicates_detected=ingestion_dups,
     )
     _stage_dq_table(postgres, "staging.dq_aq_report", report_df)
     LOGGER.info("Air-quality DQ summary: %s", summary)
@@ -140,7 +170,10 @@ def evaluate_api_and_build_report(**context):
             expected_complete_day_rows INTEGER NOT NULL,
             completeness_pct DOUBLE PRECISION NOT NULL,
             missing_values_count INTEGER NOT NULL,
+            missing_dates_count INTEGER NOT NULL DEFAULT 0,
+            missing_observations_count INTEGER NOT NULL DEFAULT 0,
             duplicate_records_count INTEGER NOT NULL,
+            ingestion_duplicates_detected INTEGER NOT NULL DEFAULT 0,
             out_of_range_count INTEGER NOT NULL,
             invalid_timestamp_count INTEGER NOT NULL,
             future_timestamp_count INTEGER NOT NULL,
@@ -148,6 +181,9 @@ def evaluate_api_and_build_report(**context):
             notes TEXT,
             PRIMARY KEY (report_date, dataset_name, city)
         );
+        ALTER TABLE data_quality_reports ADD COLUMN IF NOT EXISTS missing_dates_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE data_quality_reports ADD COLUMN IF NOT EXISTS missing_observations_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE data_quality_reports ADD COLUMN IF NOT EXISTS ingestion_duplicates_detected INTEGER NOT NULL DEFAULT 0;
         CREATE INDEX IF NOT EXISTS idx_data_quality_reports_status
             ON data_quality_reports (report_date DESC, quality_status);
         """,
@@ -160,7 +196,10 @@ def evaluate_api_and_build_report(**context):
             expected_complete_day_rows = EXCLUDED.expected_complete_day_rows,
             completeness_pct = EXCLUDED.completeness_pct,
             missing_values_count = EXCLUDED.missing_values_count,
+            missing_dates_count = EXCLUDED.missing_dates_count,
+            missing_observations_count = EXCLUDED.missing_observations_count,
             duplicate_records_count = EXCLUDED.duplicate_records_count,
+            ingestion_duplicates_detected = EXCLUDED.ingestion_duplicates_detected,
             out_of_range_count = EXCLUDED.out_of_range_count,
             invalid_timestamp_count = EXCLUDED.invalid_timestamp_count,
             future_timestamp_count = EXCLUDED.future_timestamp_count,

@@ -161,6 +161,7 @@ class ScoringConfig:
 class DQConfig:
     """Thresholds for hourly completeness, scoring eligibility, and live timestamp sync."""
 
+    expected_days: int = 60
     expected_hours_per_day: int = 24
     min_completeness_for_score: float = 75.0
     high_confidence_completeness: float = 95.0
@@ -438,6 +439,9 @@ def record_api_metrics(postgres_hook, metrics):
     frame["success"] = frame["success"].astype(bool)
     frame["duration_ms"] = pd.to_numeric(frame["duration_ms"], errors="coerce")
     frame["records_fetched"] = pd.to_numeric(frame["records_fetched"], errors="coerce").fillna(0).astype(int)
+    if "duplicates_detected" not in frame.columns:
+        frame["duplicates_detected"] = 0
+    frame["duplicates_detected"] = pd.to_numeric(frame["duplicates_detected"], errors="coerce").fillna(0).astype(int)
 
     cols = [
         "recorded_at",
@@ -450,6 +454,7 @@ def record_api_metrics(postgres_hook, metrics):
         "success",
         "duration_ms",
         "records_fetched",
+        "duplicates_detected",
         "error_reason",
     ]
     upsert_table(
@@ -466,9 +471,11 @@ def record_api_metrics(postgres_hook, metrics):
             success BOOLEAN NOT NULL,
             duration_ms DOUBLE PRECISION,
             records_fetched INTEGER NOT NULL,
+            duplicates_detected INTEGER NOT NULL DEFAULT 0,
             error_reason TEXT,
             PRIMARY KEY (recorded_at, dag_id, task_id, dataset_name)
         );
+        ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS duplicates_detected INTEGER NOT NULL DEFAULT 0;
         CREATE INDEX IF NOT EXISTS idx_pipeline_api_metrics_time
             ON pipeline_api_metrics (recorded_at DESC, dataset_name);
         """,
@@ -480,6 +487,7 @@ def record_api_metrics(postgres_hook, metrics):
             success = EXCLUDED.success,
             duration_ms = EXCLUDED.duration_ms,
             records_fetched = EXCLUDED.records_fetched,
+            duplicates_detected = EXCLUDED.duplicates_detected,
             error_reason = EXCLUDED.error_reason
         """,
         dataframe_records(frame[cols]),
@@ -641,6 +649,29 @@ def synchronize_live_readings(
     return merged[ordered_cols].sort_values(["city", "observed_at"]).reset_index(drop=True)
 
 
+def validate_and_clean_live_frame(dataframe, value_columns):
+    """Validate live numeric values against VALID_RANGES, mask out-of-range to NaN, and count anomalies."""
+    cleaned = dataframe.copy()
+    cleaned, dup_count = deduplicate_hourly_frame(cleaned)
+    invalid_counts = pd.Series(0, index=cleaned.index, dtype="int64")
+
+    for col in value_columns:
+        if col not in cleaned.columns:
+            continue
+        series = pd.to_numeric(cleaned[col], errors="coerce")
+        if col in VALID_RANGES:
+            low, high = VALID_RANGES[col]
+            bad = series.notna() & ((series < low) | (series > high))
+            if bad.any():
+                LOGGER.warning("Masked %s out-of-range live values in %s", int(bad.sum()), col)
+                invalid_counts += bad.astype("int64")
+                series = series.where(~bad, np.nan)
+        cleaned[col] = series
+
+    cleaned["invalid_values_count"] = invalid_counts.astype(int)
+    return cleaned, dup_count
+
+
 def validate_hourly_dataset(
     dataframe,
     dataset_name,
@@ -649,8 +680,10 @@ def validate_hourly_dataset(
     now_ist=None,
     today_ist=None,
     config=DEFAULT_DQ_CONFIG,
+    expected_days=None,
+    ingestion_duplicates_detected=0,
 ):
-    """Run completeness, null, duplicate, range, timestamp, and coverage checks."""
+    """Run 60-day calendar completeness, null, duplicate, range, timestamp, and coverage checks."""
     city_list = tuple(cities) if cities is not None else load_cities()
     expected_city_names = [c["name"] for c in city_list]
 
@@ -660,6 +693,12 @@ def validate_hourly_dataset(
     ref_today = today_ist if today_ist is not None else ref_now.date()
     report_date = ref_today
 
+    n_days = int(expected_days if expected_days is not None else config.expected_days)
+    expected_calendar_dates = {
+        ref_today - timedelta(days=offset) for offset in range(1, n_days + 1)
+    }
+    expected_per_city = n_days * config.expected_hours_per_day
+
     if dataframe is None or dataframe.empty:
         rows = [
             {
@@ -668,17 +707,20 @@ def validate_hourly_dataset(
                 "city": city_name,
                 "total_rows": 0,
                 "complete_day_rows": 0,
-                "expected_complete_day_rows": 0,
+                "expected_complete_day_rows": expected_per_city,
+                "missing_dates_count": n_days,
+                "missing_observations_count": expected_per_city,
                 "completeness_pct": 0.0,
                 "missing_values_count": 0,
                 "duplicate_records_count": 0,
+                "ingestion_duplicates_detected": int(ingestion_duplicates_detected) if idx == 0 else 0,
                 "out_of_range_count": 0,
                 "invalid_timestamp_count": 0,
                 "future_timestamp_count": 0,
                 "quality_status": "CRITICAL_FAIL",
                 "notes": "Dataset is empty",
             }
-            for city_name in expected_city_names
+            for idx, city_name in enumerate(expected_city_names)
         ]
         report_df = pd.DataFrame(rows)
         summary = {
@@ -687,8 +729,11 @@ def validate_hourly_dataset(
             "cities_covered": 0,
             "expected_cities": len(expected_city_names),
             "completeness_pct": 0.0,
+            "missing_dates_count": int(report_df["missing_dates_count"].sum()),
+            "missing_observations_count": int(report_df["missing_observations_count"].sum()),
             "missing_values_count": 0,
             "duplicate_records_count": 0,
+            "ingestion_duplicates_detected": int(ingestion_duplicates_detected),
             "out_of_range_count": 0,
             "invalid_timestamp_count": 0,
             "future_timestamp_count": 0,
@@ -706,13 +751,11 @@ def validate_hourly_dataset(
     df["_invalid_ts"] = invalid_ts_mask
     df["_future_ts"] = future_ts_mask
 
-    complete_dates = sorted({d for d in df.loc[~invalid_ts_mask, "_date"].dropna() if d < ref_today})
-    expected_per_city = len(complete_dates) * config.expected_hours_per_day
-
     rows = []
-    for city_name in expected_city_names:
+    for idx, city_name in enumerate(expected_city_names):
         city_df = df[df["city"] == city_name]
         total_rows = int(len(city_df))
+        city_ing_dups = int(ingestion_duplicates_detected) if idx == 0 else 0
         if total_rows == 0:
             rows.append(
                 {
@@ -722,9 +765,12 @@ def validate_hourly_dataset(
                     "total_rows": 0,
                     "complete_day_rows": 0,
                     "expected_complete_day_rows": expected_per_city,
+                    "missing_dates_count": n_days,
+                    "missing_observations_count": expected_per_city,
                     "completeness_pct": 0.0,
                     "missing_values_count": 0,
                     "duplicate_records_count": 0,
+                    "ingestion_duplicates_detected": city_ing_dups,
                     "out_of_range_count": 0,
                     "invalid_timestamp_count": 0,
                     "future_timestamp_count": 0,
@@ -734,9 +780,12 @@ def validate_hourly_dataset(
             )
             continue
 
-        complete_mask = (~city_df["_invalid_ts"]) & (city_df["_date"] < ref_today)
-        complete_city = city_df[complete_mask]
-        complete_rows = int(complete_city["_obs_ist"].nunique())
+        window_mask = (~city_df["_invalid_ts"]) & (city_df["_date"].isin(expected_calendar_dates))
+        window_city = city_df[window_mask]
+        complete_rows = int(window_city["_obs_ist"].nunique())
+        present_dates = set(window_city["_date"].dropna())
+        missing_dates_count = len(expected_calendar_dates - present_dates)
+        missing_obs_count = max(0, expected_per_city - complete_rows)
         completeness_pct = (
             round(min(100.0, complete_rows / expected_per_city * 100.0), 2)
             if expected_per_city > 0
@@ -769,8 +818,14 @@ def validate_hourly_dataset(
             notes.append(f"low_completeness={completeness_pct}%")
         elif completeness_pct < config.high_confidence_completeness:
             notes.append(f"partial_completeness={completeness_pct}%")
+        if missing_dates_count > 0:
+            notes.append(f"missing_dates={missing_dates_count}")
+        if missing_obs_count > 0:
+            notes.append(f"missing_hours={missing_obs_count}")
         if dup_count > 0:
-            notes.append(f"duplicates={dup_count}")
+            notes.append(f"db_duplicates={dup_count}")
+        if city_ing_dups > 0:
+            notes.append(f"ingestion_duplicates_removed={city_ing_dups}")
         if out_of_range_cols:
             notes.append(f"out_of_range=({','.join(out_of_range_cols)})")
         if invalid_ts_count > 0:
@@ -784,7 +839,14 @@ def validate_hourly_dataset(
             or future_ts_count > 0
         ):
             status = "CRITICAL_FAIL"
-        elif completeness_pct < config.high_confidence_completeness or missing_count > 0 or out_of_range_count > 0 or dup_count > 0:
+        elif (
+            completeness_pct < config.high_confidence_completeness
+            or missing_dates_count > 0
+            or missing_count > 0
+            or out_of_range_count > 0
+            or dup_count > 0
+            or city_ing_dups > 0
+        ):
             status = "WARN"
         else:
             status = "PASS"
@@ -797,9 +859,12 @@ def validate_hourly_dataset(
                 "total_rows": total_rows,
                 "complete_day_rows": complete_rows,
                 "expected_complete_day_rows": expected_per_city,
+                "missing_dates_count": missing_dates_count,
+                "missing_observations_count": missing_obs_count,
                 "completeness_pct": completeness_pct,
                 "missing_values_count": missing_count,
                 "duplicate_records_count": dup_count,
+                "ingestion_duplicates_detected": city_ing_dups,
                 "out_of_range_count": out_of_range_count,
                 "invalid_timestamp_count": invalid_ts_count,
                 "future_timestamp_count": future_ts_count,
@@ -825,8 +890,11 @@ def validate_hourly_dataset(
         "cities_covered": cities_covered,
         "expected_cities": len(expected_city_names),
         "completeness_pct": overall_comp,
+        "missing_dates_count": int(report_df["missing_dates_count"].sum()),
+        "missing_observations_count": int(report_df["missing_observations_count"].sum()),
         "missing_values_count": int(report_df["missing_values_count"].sum()),
         "duplicate_records_count": int(report_df["duplicate_records_count"].sum()),
+        "ingestion_duplicates_detected": int(report_df["ingestion_duplicates_detected"].sum()),
         "out_of_range_count": int(report_df["out_of_range_count"].sum()),
         "invalid_timestamp_count": int(report_df["invalid_timestamp_count"].sum()),
         "future_timestamp_count": int(report_df["future_timestamp_count"].sum()),
@@ -1119,7 +1187,7 @@ def build_daily_features(
 
 def _aqi_to_points(aqi_val, config):
     if pd.isna(aqi_val):
-        return 0
+        return pd.NA
     val = float(aqi_val)
     if val <= config.aqi_moderate_min:
         return 0
@@ -1134,7 +1202,12 @@ def _aqi_to_points(aqi_val, config):
 
 def _describe_contributing_factors(row, status):
     if status != "OK":
-        return "Insufficient data for reliable score"
+        missing_parts = [
+            col for col in SCORE_COMPONENT_COLUMNS if pd.isna(row[col])
+        ]
+        if missing_parts:
+            return f"Insufficient data (missing components: {', '.join(missing_parts)})"
+        return f"Insufficient data (completeness {row['data_completeness_pct']:.1f}% below threshold)"
     factors = []
     if int(row["aqi_points"]) > 0:
         factors.append(f"AQI +{int(row['aqi_points'])}")
@@ -1155,7 +1228,7 @@ def score_city_snapshot(
     dq_config=DEFAULT_DQ_CONFIG,
     run_date=None,
 ):
-    """Score city feature rows on a 0-9 risk scale while flagging insufficient data."""
+    """Score city feature rows on a 0-9 risk scale without treating missing components as zero risk."""
     if latest_df.empty:
         raise ValueError("No feature rows found; run weather_features_dag first")
 
@@ -1167,27 +1240,57 @@ def score_city_snapshot(
     scored["data_completeness_pct"] = completeness
 
     aqi_series = pd.to_numeric(scored["aqi_max"], errors="coerce")
-    has_required_data = aqi_series.notna() & (completeness >= dq_config.min_completeness_for_score)
+    pm25_flag = pd.to_numeric(scored["pm25_rising_flag"], errors="coerce")
+    heat_series = pd.to_numeric(scored["heat_level"], errors="coerce")
+    rain_series = pd.to_numeric(scored["rain_flag"], errors="coerce")
+    humid_series = pd.to_numeric(scored["humid_flag"], errors="coerce")
 
-    scored["aqi_points"] = aqi_series.apply(lambda v: _aqi_to_points(v, config)).astype(int)
-    scored["pm25_trend_points"] = (
-        pd.to_numeric(scored["pm25_rising_flag"], errors="coerce").fillna(0).astype(int)
-        * config.pm25_trend_points
+    scored["aqi_points"] = pd.Series(
+        [_aqi_to_points(v, config) for v in aqi_series], index=scored.index, dtype="Int64"
     )
-    scored["heat_points"] = pd.to_numeric(scored["heat_level"], errors="coerce").fillna(0).astype(int)
-    scored["rain_points"] = (
-        pd.to_numeric(scored["rain_flag"], errors="coerce").fillna(0).astype(int) * config.rain_points
+    scored["pm25_trend_points"] = pd.Series(
+        np.where(pm25_flag.notna(), pm25_flag * config.pm25_trend_points, pd.NA),
+        index=scored.index,
+        dtype="Int64",
     )
-    scored["humidity_points"] = (
-        pd.to_numeric(scored["humid_flag"], errors="coerce").fillna(0).astype(int)
-        * config.humidity_points
+    scored["heat_points"] = pd.Series(
+        np.where(heat_series.notna(), heat_series, pd.NA),
+        index=scored.index,
+        dtype="Int64",
+    )
+    scored["rain_points"] = pd.Series(
+        np.where(rain_series.notna(), rain_series * config.rain_points, pd.NA),
+        index=scored.index,
+        dtype="Int64",
+    )
+    scored["humidity_points"] = pd.Series(
+        np.where(humid_series.notna(), humid_series * config.humidity_points, pd.NA),
+        index=scored.index,
+        dtype="Int64",
     )
 
-    raw_total = scored[list(SCORE_COMPONENT_COLUMNS)].sum(axis=1).astype(int)
-    if (raw_total > config.max_score).any() or (raw_total < config.min_score).any():
-        raise ValueError(
-            f"Calculated city risk_score is outside the required {config.min_score}-{config.max_score} range"
+    all_components_present = (
+        scored["aqi_points"].notna()
+        & scored["pm25_trend_points"].notna()
+        & scored["heat_points"].notna()
+        & scored["rain_points"].notna()
+        & scored["humidity_points"].notna()
+    )
+    has_required_data = all_components_present & (completeness >= dq_config.min_completeness_for_score)
+
+    raw_total = pd.Series(pd.NA, index=scored.index, dtype="Int64")
+    if all_components_present.any():
+        sums = (
+            scored.loc[all_components_present, list(SCORE_COMPONENT_COLUMNS)]
+            .astype(int)
+            .sum(axis=1)
+            .astype(int)
         )
+        if (sums > config.max_score).any() or (sums < config.min_score).any():
+            raise ValueError(
+                f"Calculated city risk_score is outside the required {config.min_score}-{config.max_score} range"
+            )
+        raw_total.loc[all_components_present] = sums
 
     scored["score_status"] = np.where(has_required_data, "OK", "INSUFFICIENT_DATA")
     scored["risk_score"] = pd.Series(
@@ -1199,24 +1302,10 @@ def score_city_snapshot(
         classify_risk_category(score, status)
         for score, status in zip(scored["risk_score"], scored["score_status"])
     ]
-
-    has_trend_window = (
-        pd.to_numeric(scored.get("pm25_rising_flag"), errors="coerce").notna()
-        if "pm25_rising_flag" in scored.columns
-        else pd.Series(False, index=scored.index)
-    )
-    has_weather = (
-        pd.to_numeric(scored.get("apparent_temp_max"), errors="coerce").notna()
-        & pd.to_numeric(scored.get("rain_sum_mm"), errors="coerce").notna()
-    )
     scored["score_confidence"] = np.where(
         ~has_required_data,
         "Low",
-        np.where(
-            (completeness >= dq_config.high_confidence_completeness) & has_trend_window & has_weather,
-            "High",
-            "Medium",
-        ),
+        np.where(completeness >= dq_config.high_confidence_completeness, "High", "Medium"),
     )
     scored["contributing_factors"] = [
         _describe_contributing_factors(row, row["score_status"])
@@ -1283,7 +1372,7 @@ def score_historical_cities(
 
 
 def ensure_city_score_history_schema(postgres_hook):
-    """Safely create or migrate city_score_history without losing existing historical rows."""
+    """Safely create or migrate city_score_history without losing existing rows or fabricating metrics."""
     connection = postgres_hook.get_conn()
     cursor = connection.cursor()
     try:
@@ -1297,12 +1386,12 @@ def ensure_city_score_history_schema(postgres_hook):
                 risk_category TEXT NOT NULL,
                 score_status TEXT NOT NULL,
                 score_confidence TEXT NOT NULL,
-                data_completeness_pct DOUBLE PRECISION NOT NULL,
-                aqi_points INTEGER NOT NULL,
-                pm25_trend_points INTEGER NOT NULL,
-                heat_points INTEGER NOT NULL,
-                rain_points INTEGER NOT NULL,
-                humidity_points INTEGER NOT NULL,
+                data_completeness_pct DOUBLE PRECISION,
+                aqi_points INTEGER,
+                pm25_trend_points INTEGER,
+                heat_points INTEGER,
+                rain_points INTEGER,
+                humidity_points INTEGER,
                 contributing_factors TEXT NOT NULL,
                 PRIMARY KEY (observation_date, city)
             );
@@ -1326,13 +1415,46 @@ def ensure_city_score_history_schema(postgres_hook):
             "ALTER TABLE city_score_history DROP CONSTRAINT IF EXISTS city_score_history_risk_score_check;",
             "ALTER TABLE city_score_history ALTER COLUMN risk_score DROP NOT NULL;",
             "ALTER TABLE city_score_history ADD CONSTRAINT city_score_history_risk_score_check CHECK (risk_score IS NULL OR risk_score BETWEEN 0 AND 9);",
-            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS risk_category TEXT DEFAULT 'Moderate';",
-            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS score_status TEXT DEFAULT 'OK';",
-            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS score_confidence TEXT DEFAULT 'Medium';",
-            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS data_completeness_pct DOUBLE PRECISION DEFAULT 100.0;",
-            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS contributing_factors TEXT DEFAULT 'Migrated legacy row';",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS risk_category TEXT;",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS score_status TEXT;",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS score_confidence TEXT;",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS data_completeness_pct DOUBLE PRECISION;",
+            "ALTER TABLE city_score_history ADD COLUMN IF NOT EXISTS contributing_factors TEXT;",
+            "ALTER TABLE city_score_history ALTER COLUMN data_completeness_pct DROP NOT NULL;",
+            "ALTER TABLE city_score_history ALTER COLUMN aqi_points DROP NOT NULL;",
+            "ALTER TABLE city_score_history ALTER COLUMN pm25_trend_points DROP NOT NULL;",
+            "ALTER TABLE city_score_history ALTER COLUMN heat_points DROP NOT NULL;",
+            "ALTER TABLE city_score_history ALTER COLUMN rain_points DROP NOT NULL;",
+            "ALTER TABLE city_score_history ALTER COLUMN humidity_points DROP NOT NULL;",
         ):
             cursor.execute(ddl)
+
+        # Backfill migrated legacy rows accurately from existing risk_score without fabricating completeness.
+        cursor.execute(
+            """
+            UPDATE city_score_history
+            SET risk_category = CASE
+                    WHEN risk_score IS NULL THEN 'Insufficient Data'
+                    WHEN risk_score <= 2 THEN 'Low'
+                    WHEN risk_score <= 4 THEN 'Moderate'
+                    WHEN risk_score <= 6 THEN 'High'
+                    ELSE 'Severe'
+                END,
+                score_status = COALESCE(
+                    score_status,
+                    CASE WHEN risk_score IS NULL THEN 'INSUFFICIENT_DATA' ELSE 'LEGACY_MIGRATED' END
+                ),
+                score_confidence = COALESCE(score_confidence, 'Unknown'),
+                contributing_factors = COALESCE(
+                    contributing_factors,
+                    'Migrated legacy row (completeness not recorded in prior schema)'
+                )
+            WHERE risk_category IS NULL
+               OR score_status IS NULL
+               OR score_confidence IS NULL
+               OR contributing_factors IS NULL;
+            """
+        )
 
         cursor.execute(
             """
@@ -1353,7 +1475,6 @@ def ensure_city_score_history_schema(postgres_hook):
             if pk_rows:
                 constraint_name = pk_rows[0][1]
                 cursor.execute(f'ALTER TABLE city_score_history DROP CONSTRAINT "{constraint_name}";')
-            # Keep the latest run_date per (observation_date, city) if legacy data collided.
             cursor.execute(
                 """
                 DELETE FROM city_score_history a
@@ -1380,6 +1501,40 @@ def ensure_city_score_history_schema(postgres_hook):
         connection.close()
 
 
+def ensure_readonly_analytics_role(postgres_hook):
+    """Ensure read-only Metabase DB account exists on both new and upgraded deployments."""
+    ro_user = os.environ.get("METABASE_ANALYTICS_USER", "metabase_ro").strip()
+    ro_pass = os.environ.get("METABASE_ANALYTICS_PASSWORD", "").strip()
+    if not ro_user or not ro_pass:
+        return False
+
+    connection = postgres_hook.get_conn()
+    cursor = connection.cursor()
+    try:
+        cursor.execute("SELECT current_user;")
+        owner = cursor.fetchone()[0]
+        cursor.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (ro_user,))
+        if cursor.fetchone() is None:
+            cursor.execute(f'CREATE ROLE "{ro_user}" LOGIN PASSWORD %s;', (ro_pass,))
+        else:
+            cursor.execute(f'ALTER ROLE "{ro_user}" WITH LOGIN PASSWORD %s;', (ro_pass,))
+        cursor.execute(f'GRANT CONNECT ON DATABASE weather_pipeline_db TO "{ro_user}";')
+        cursor.execute(f'GRANT USAGE ON SCHEMA public TO "{ro_user}";')
+        cursor.execute(f'GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{ro_user}";')
+        cursor.execute(
+            f'ALTER DEFAULT PRIVILEGES FOR ROLE "{owner}" IN SCHEMA public GRANT SELECT ON TABLES TO "{ro_user}";'
+        )
+        connection.commit()
+        return True
+    except Exception as exc:
+        connection.rollback()
+        LOGGER.warning("Could not ensure read-only analytics role '%s': %s", ro_user, exc)
+        return False
+    finally:
+        cursor.close()
+        connection.close()
+
+
 def compute_kpis_from_frames(
     api_metrics_df,
     dq_reports_df,
@@ -1390,10 +1545,11 @@ def compute_kpis_from_frames(
     cities=None,
     db_duplicate_count=None,
 ):
-    """Compute measurable business & technical KPIs from actual pipeline results."""
+    """Compute measurable business & technical KPIs from actual pipeline results without fabricating defaults."""
     ref_date = run_date if run_date is not None else ist_today()
     city_list = tuple(cities) if cities is not None else load_cities()
-    expected_city_count = len(city_list)
+    expected_city_names = [c["name"] for c in city_list]
+    expected_city_count = len(expected_city_names)
 
     if api_metrics_df is not None and not api_metrics_df.empty:
         api_success_pct = round(float(api_metrics_df["success"].astype(bool).mean() * 100.0), 2)
@@ -1401,42 +1557,72 @@ def compute_kpis_from_frames(
         api_success_pct = np.nan
 
     if dq_reports_df is not None and not dq_reports_df.empty:
-        hourly_completeness = round(float(pd.to_numeric(dq_reports_df["completeness_pct"], errors="coerce").mean()), 2)
-        dq_dups = int(pd.to_numeric(dq_reports_df["duplicate_records_count"], errors="coerce").fillna(0).sum())
+        hourly_completeness = round(
+            float(pd.to_numeric(dq_reports_df["completeness_pct"], errors="coerce").mean()), 2
+        )
+        dq_dups = int(
+            pd.to_numeric(dq_reports_df["duplicate_records_count"], errors="coerce").fillna(0).sum()
+        )
+        if "ingestion_duplicates_detected" in dq_reports_df.columns:
+            dq_dups += int(
+                pd.to_numeric(dq_reports_df["ingestion_duplicates_detected"], errors="coerce")
+                .fillna(0)
+                .sum()
+            )
     else:
         hourly_completeness = np.nan
-        dq_dups = 0
+        dq_dups = None
 
-    duplicate_records = int(db_duplicate_count) + dq_dups if db_duplicate_count is not None else dq_dups
+    if db_duplicate_count is None and dq_dups is None:
+        duplicate_records = np.nan
+    else:
+        duplicate_records = float((db_duplicate_count or 0) + (dq_dups or 0))
 
     if scores_df is not None and not scores_df.empty:
         cities_monitored = int(scores_df["city"].nunique())
-        cities_monitored_pct = round(cities_monitored / expected_city_count * 100.0, 2) if expected_city_count else 0.0
-        daily_score_coverage = (
+        cities_monitored_pct = (
+            round(cities_monitored / expected_city_count * 100.0, 2) if expected_city_count else np.nan
+        )
+        daily_score_coverage = float(
             int((scores_df["score_status"] == "OK").sum())
             if "score_status" in scores_df.columns
             else int(scores_df["risk_score"].notna().sum())
         )
     else:
-        cities_monitored_pct = 0.0
-        daily_score_coverage = 0
+        cities_monitored_pct = np.nan
+        daily_score_coverage = np.nan
 
-    if features_df is not None and not features_df.empty:
-        historical_days = int(features_df["date"].nunique())
+    if features_df is not None and not features_df.empty and expected_city_count > 0:
+        city_day_counts = features_df.groupby("city")["date"].nunique().to_dict()
+        per_city_days = [int(city_day_counts.get(city_name, 0)) for city_name in expected_city_names]
+        historical_days = float(min(per_city_days))
     else:
-        historical_days = 0
+        historical_days = np.nan
 
-    if live_df is not None and not live_df.empty:
-        ts = pd.to_datetime(live_df["observed_at"], utc=True).sort_values().drop_duplicates()
-        diffs = ts.diff().dt.total_seconds().dropna() / 60.0
-        live_polling_interval = round(float(diffs.median()), 2) if not diffs.empty else np.nan
-        if "is_stale_or_mismatched" in live_df.columns:
-            latest_live = live_df.sort_values("observed_at").groupby("city", as_index=False).last()
-            live_sync_health_pct = round(float((~latest_live["is_stale_or_mismatched"].astype(bool)).mean() * 100.0), 2)
-        else:
-            live_sync_health_pct = np.nan
+    # Compute live polling interval from actual API execution timestamps (recorded_at) for weather_live_dag.
+    live_polling_interval = np.nan
+    if (
+        api_metrics_df is not None
+        and not api_metrics_df.empty
+        and {"recorded_at", "dag_id", "dataset_name", "success"}.issubset(api_metrics_df.columns)
+    ):
+        live_polls = api_metrics_df[
+            (api_metrics_df["dag_id"] == "weather_live_dag")
+            & (api_metrics_df["dataset_name"] == "weather_live")
+            & (api_metrics_df["success"].astype(bool))
+        ]
+        if len(live_polls) >= 2:
+            exec_ts = pd.to_datetime(live_polls["recorded_at"], utc=True).sort_values().drop_duplicates()
+            diffs = exec_ts.diff().dt.total_seconds().dropna() / 60.0
+            if not diffs.empty:
+                live_polling_interval = round(float(diffs.median()), 2)
+
+    if live_df is not None and not live_df.empty and "is_stale_or_mismatched" in live_df.columns:
+        latest_live = live_df.sort_values("observed_at").groupby("city", as_index=False).last()
+        live_sync_health_pct = round(
+            float((~latest_live["is_stale_or_mismatched"].astype(bool)).mean() * 100.0), 2
+        )
     else:
-        live_polling_interval = np.nan
         live_sync_health_pct = np.nan
 
     rows = [
@@ -1455,7 +1641,7 @@ def compute_kpis_from_frames(
             95.0,
             "%",
             "data_quality_reports",
-            "AVG(completeness_pct) across all datasets and cities",
+            "AVG(completeness_pct) against expected 60-day x 24h calendar",
             "NO_DATA" if pd.isna(hourly_completeness) else ("MET" if hourly_completeness >= 95.0 else "BELOW_TARGET"),
         ),
         (
@@ -1465,15 +1651,15 @@ def compute_kpis_from_frames(
             "%",
             "city_risk_scores",
             f"COUNT(DISTINCT city) / {expected_city_count} * 100",
-            "MET" if cities_monitored_pct >= 100.0 else "BELOW_TARGET",
+            "NO_DATA" if pd.isna(cities_monitored_pct) else ("MET" if cities_monitored_pct >= 100.0 else "BELOW_TARGET"),
         ),
         (
             "live_polling_interval_minutes",
             live_polling_interval,
             15.0,
             "minutes",
-            "weather_live_readings",
-            "Median minutes between consecutive distinct observed_at timestamps",
+            "pipeline_api_metrics",
+            "Median minutes between consecutive successful weather_live_dag API executions (recorded_at)",
             "NO_DATA" if pd.isna(live_polling_interval) else ("MET" if live_polling_interval <= 15.0 else "BELOW_TARGET"),
         ),
         (
@@ -1487,30 +1673,30 @@ def compute_kpis_from_frames(
         ),
         (
             "duplicate_database_records",
-            float(duplicate_records),
+            duplicate_records,
             0.0,
             "count",
             "data_quality_reports",
-            "Direct DB duplicate key checks + raw ingestion duplicates detected",
-            "MET" if duplicate_records == 0 else "BELOW_TARGET",
+            "Direct DB duplicate key checks + raw ingestion duplicates detected before deduplication",
+            "NO_DATA" if pd.isna(duplicate_records) else ("MET" if duplicate_records == 0 else "BELOW_TARGET"),
         ),
         (
             "daily_risk_score_coverage_cities",
-            float(daily_score_coverage),
+            daily_score_coverage,
             float(expected_city_count),
             "cities",
             "city_risk_scores",
             "COUNT(*) WHERE score_status = 'OK'",
-            "MET" if daily_score_coverage >= expected_city_count else "BELOW_TARGET",
+            "NO_DATA" if pd.isna(daily_score_coverage) else ("MET" if daily_score_coverage >= expected_city_count else "BELOW_TARGET"),
         ),
         (
             "historical_data_coverage_days",
-            float(historical_days),
+            historical_days,
             60.0,
             "days",
             "weather_features_final",
-            "COUNT(DISTINCT date) of complete days from historical lookback window",
-            "MET" if historical_days >= 60 else "BELOW_TARGET",
+            "MIN(COUNT(DISTINCT date)) across all configured cities",
+            "NO_DATA" if pd.isna(historical_days) else ("MET" if historical_days >= 60 else "BELOW_TARGET"),
         ),
     ]
 

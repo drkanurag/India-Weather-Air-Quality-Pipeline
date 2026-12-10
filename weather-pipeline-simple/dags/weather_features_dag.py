@@ -144,15 +144,17 @@ def join_and_add_flags():
 def load_and_export():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     feature_cols = ", ".join(FEATURE_COLUMNS)
+    update_cols = [col for col in FEATURE_COLUMNS if col not in ("date", "city")]
+    update_clause = ", ".join(f"{col} = EXCLUDED.{col}" for col in update_cols)
     run_sql_statements(
         postgres,
         [
             build_feature_create_sql("weather_features_final", primary_key=("date", "city")),
-            "TRUNCATE TABLE weather_features_final",
             *build_feature_alter_statements("weather_features_final"),
             f"""
             INSERT INTO weather_features_final ({feature_cols})
             SELECT {feature_cols} FROM staging.weather_features_prepared
+            ON CONFLICT (date, city) DO UPDATE SET {update_clause}
             """,
             """
             CREATE INDEX IF NOT EXISTS idx_weather_features_final_city_date

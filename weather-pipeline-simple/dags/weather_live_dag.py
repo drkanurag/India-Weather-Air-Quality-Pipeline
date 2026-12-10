@@ -13,6 +13,7 @@ from pipeline_utils import (
     build_table_alter_statements,
     build_table_create_sql,
     dataframe_records,
+    ensure_readonly_analytics_role,
     fetch_open_meteo_with_metrics,
     ist_today,
     parse_open_meteo_response,
@@ -23,6 +24,7 @@ from pipeline_utils import (
     send_pipeline_alert,
     synchronize_live_readings,
     upsert_table,
+    validate_and_clean_live_frame,
 )
 
 
@@ -42,6 +44,7 @@ LIVE_SCHEMA = (
     ("timestamp_diff_minutes", "DOUBLE PRECISION"),
     ("is_stale_or_mismatched", "BOOLEAN NOT NULL"),
     ("sync_status", "TEXT NOT NULL"),
+    ("invalid_values_count", "INTEGER NOT NULL DEFAULT 0"),
     ("city", "TEXT NOT NULL"),
     *((col, "DOUBLE PRECISION") for col in WEATHER_CURRENT_VARS),
     *((col, "DOUBLE PRECISION") for col in AIR_QUALITY_CURRENT_VARS),
@@ -96,13 +99,34 @@ def fetch_live_readings():
         )
         raise
 
-    _safe_record_metrics(postgres, metrics)
+    try:
+        weather_df = parse_open_meteo_response(weather_payload, WEATHER_CURRENT_VARS, mode="current")
+        weather_df, w_dups = validate_and_clean_live_frame(weather_df, WEATHER_CURRENT_VARS)
+        weather_metric["duplicates_detected"] = int(w_dups)
 
-    weather_df = parse_open_meteo_response(weather_payload, WEATHER_CURRENT_VARS, mode="current")
-    aq_df = parse_open_meteo_response(aq_payload, AIR_QUALITY_CURRENT_VARS, mode="current")
+        aq_df = parse_open_meteo_response(aq_payload, AIR_QUALITY_CURRENT_VARS, mode="current")
+        aq_df, aq_dups = validate_and_clean_live_frame(aq_df, AIR_QUALITY_CURRENT_VARS)
+        aq_metric["duplicates_detected"] = int(aq_dups)
+    finally:
+        _safe_record_metrics(postgres, metrics)
+
+    w_invalid_map = (
+        dict(zip(weather_df["city"], weather_df["invalid_values_count"]))
+        if not weather_df.empty and "invalid_values_count" in weather_df.columns
+        else {}
+    )
+    aq_invalid_map = (
+        dict(zip(aq_df["city"], aq_df["invalid_values_count"]))
+        if not aq_df.empty and "invalid_values_count" in aq_df.columns
+        else {}
+    )
+
     synchronized = synchronize_live_readings(weather_df, aq_df)
     if synchronized.empty:
         raise ValueError("Open-Meteo returned no usable live readings")
+    synchronized["invalid_values_count"] = synchronized["city"].map(
+        lambda c: int(w_invalid_map.get(c, 0)) + int(aq_invalid_map.get(c, 0))
+    )
 
     replace_table(
         postgres,
@@ -142,6 +166,7 @@ def append_to_postgres():
         "timestamp_diff_minutes",
         "is_stale_or_mismatched",
         "sync_status",
+        "invalid_values_count",
         *LIVE_METRIC_COLUMNS,
     ]
     updates = ", ".join(f"{col} = EXCLUDED.{col}" for col in update_cols)
@@ -159,6 +184,7 @@ def append_to_postgres():
         postgres,
         ["DELETE FROM weather_live_readings WHERE observed_at < NOW() - INTERVAL '30 days'"],
     )
+    ensure_readonly_analytics_role(postgres)
 
 
 def export_live_csv():

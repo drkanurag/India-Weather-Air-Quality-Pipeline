@@ -11,6 +11,8 @@ x-airflow-common: &airflow-common
     # Connection used by every DAG (PostgresHook conn id: weather_pipeline_postgres)
     AIRFLOW_CONN_WEATHER_PIPELINE_POSTGRES: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/weather_pipeline_db
     PIPELINE_CITIES_FILE: /opt/airflow/config/cities.json
+    METABASE_ANALYTICS_USER: ${METABASE_ANALYTICS_USER:-metabase_ro}
+    METABASE_ANALYTICS_PASSWORD: ${METABASE_ANALYTICS_PASSWORD:-}
     PIPELINE_ALERTS_ENABLED: ${PIPELINE_ALERTS_ENABLED:-false}
     PIPELINE_ALERT_EMAILS: ${PIPELINE_ALERT_EMAILS:-}
     AIRFLOW__SMTP__SMTP_HOST: ${AIRFLOW__SMTP__SMTP_HOST:-}
