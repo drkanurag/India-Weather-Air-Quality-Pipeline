@@ -15,7 +15,9 @@ from pipeline_utils import (
     dataframe_records,
     ensure_city_score_history_schema,
     ensure_readonly_analytics_role,
+    ist_now,
     ist_today,
+    record_pipeline_execution_report,
     replace_table,
     run_sql_statements,
     save_dataframe,
@@ -271,27 +273,32 @@ def _count_direct_db_duplicates(postgres):
             df = postgres.get_pandas_df(
                 f"SELECT COALESCE(SUM(cnt - 1), 0) AS dups FROM (SELECT COUNT(*) AS cnt FROM {table} GROUP BY {key_cols} HAVING COUNT(*) > 1) AS sub"
             )
-            if not df.empty:
-                total_dups += int(df["dups"].iloc[0])
-        except Exception:
-            continue
+            if df.empty:
+                LOGGER.error("Duplicate check returned empty result for %s", table)
+                return None
+            total_dups += int(df["dups"].iloc[0])
+        except Exception as exc:
+            LOGGER.error("Duplicate check query failed for %s: %s", table, exc)
+            return None
     return total_dups
 
 
 def compute_pipeline_kpis():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    today = ist_today()
+    now = ist_now()
+    today = now.date()
 
     def _safe_query(sql):
         try:
             return postgres.get_pandas_df(sql)
         except Exception as exc:
-            LOGGER.warning("KPI query fallback to empty DataFrame (%s): %s", sql[:40], exc)
-            return pd.DataFrame()
+            LOGGER.error("KPI query failed (%s): %s", sql[:60], exc)
+            return None
 
     api_df = _safe_query(
         """
-        SELECT recorded_at, dag_id, dataset_name, success
+        SELECT recorded_at, dag_id, dataset_name, success,
+               http_success, parse_success, validation_success, db_ingestion_success
         FROM pipeline_api_metrics
         WHERE recorded_at >= NOW() - INTERVAL '7 days'
         """
@@ -304,7 +311,7 @@ def compute_pipeline_kpis():
         WHERE report_date = '{today.isoformat()}'::date
         """
     )
-    if dq_df.empty:
+    if dq_df is not None and dq_df.empty:
         dq_df = _safe_query(
             """
             SELECT completeness_pct, duplicate_records_count,
@@ -314,11 +321,7 @@ def compute_pipeline_kpis():
             LIMIT 16
             """
         )
-    if dq_df.empty:
-        dq_df = _safe_query(
-            "SELECT completeness_pct, duplicate_records_count FROM data_quality_reports ORDER BY report_date DESC LIMIT 16"
-        )
-    features_df = _safe_query("SELECT date, city FROM weather_features_final")
+    features_df = _safe_query("SELECT date, city, data_completeness_pct FROM weather_features_final")
     scores_df = _safe_query("SELECT city, risk_score, score_status FROM city_risk_scores")
     live_df = _safe_query("SELECT observed_at, city, is_stale_or_mismatched FROM weather_live_readings WHERE observed_at >= NOW() - INTERVAL '24 hours'")
     db_dups = _count_direct_db_duplicates(postgres)
@@ -331,6 +334,7 @@ def compute_pipeline_kpis():
         live_df,
         run_date=today,
         db_duplicate_count=db_dups,
+        now_ist=now,
     )
     cols = [
         "run_date",
@@ -403,6 +407,14 @@ def load_and_export():
     if not top_risk.empty:
         save_dataframe(top_risk, f"dashboard/weather_dashboard_top_risk_{today}.csv")
     save_dataframe(kpis, f"kpis/pipeline_kpis_{today}.csv")
+    record_pipeline_execution_report(
+        postgres,
+        "weather_scoring_dag",
+        "load_and_export",
+        "SUCCESS",
+        records_processed=len(scores) + len(history),
+        details=f"scores={len(scores)} history={len(history)} kpis={len(kpis)}",
+    )
 
 
 with DAG(
