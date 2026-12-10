@@ -35,8 +35,7 @@ def compute_indicators():
     replace_table(
         postgres,
         """
-        DROP TABLE IF EXISTS banking_indicators;
-        CREATE TABLE banking_indicators (
+        CREATE TABLE IF NOT EXISTS banking_indicators (
             date DATE NOT NULL,
             symbol TEXT NOT NULL,
             open DOUBLE PRECISION,
@@ -54,6 +53,7 @@ def compute_indicators():
             volume_spike_ratio DOUBLE PRECISION,
             PRIMARY KEY (date, symbol)
         );
+        TRUNCATE TABLE banking_indicators;
         """,
         """
         INSERT INTO banking_indicators
@@ -116,12 +116,35 @@ def load_and_export():
     run_sql_statements(
         postgres,
         [
-            "DROP TABLE IF EXISTS banking_features_final",
             """
-            CREATE TABLE banking_features_final AS
+            CREATE TABLE IF NOT EXISTS banking_features_final (
+                date DATE NOT NULL,
+                symbol TEXT NOT NULL,
+                close DOUBLE PRECISION,
+                volume BIGINT,
+                price_change_pct DOUBLE PRECISION,
+                ma20 DOUBLE PRECISION,
+                ma30 DOUBLE PRECISION,
+                rsi DOUBLE PRECISION,
+                macd DOUBLE PRECISION,
+                volatility_20d DOUBLE PRECISION,
+                drawdown_pct DOUBLE PRECISION,
+                volume_spike_ratio DOUBLE PRECISION,
+                pe_ratio DOUBLE PRECISION,
+                market_cap BIGINT,
+                beta DOUBLE PRECISION,
+                eps DOUBLE PRECISION,
+                trend_signal INTEGER,
+                momentum_flag INTEGER,
+                volume_flag INTEGER,
+                PRIMARY KEY (date, symbol)
+            )
+            """,
+            "TRUNCATE TABLE banking_features_final",
+            """
+            INSERT INTO banking_features_final
             SELECT * FROM staging.banking_features_prepared
             """,
-            "ALTER TABLE banking_features_final ADD PRIMARY KEY (date, symbol)",
             """
             CREATE INDEX IF NOT EXISTS idx_banking_features_final_symbol_date
             ON banking_features_final (symbol, date DESC)

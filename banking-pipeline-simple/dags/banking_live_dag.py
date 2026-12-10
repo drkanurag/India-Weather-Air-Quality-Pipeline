@@ -1,8 +1,9 @@
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta, timezone
 
 import pandas as pd
 import yfinance as yf
 from airflow import DAG
+from airflow.exceptions import AirflowSkipException
 from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
@@ -11,10 +12,15 @@ from pipeline_utils import (
     dataframe_records,
     normalize_yfinance_frame,
     replace_table,
+    run_sql_statements,
     save_dataframe,
     upsert_table,
     utc_today,
 )
+
+IST = timezone(timedelta(hours=5, minutes=30))
+NSE_OPEN = time(9, 15)
+NSE_CLOSE = time(15, 30)
 
 
 DEFAULT_ARGS = {
@@ -24,7 +30,15 @@ DEFAULT_ARGS = {
 }
 
 
-def fetch_5min_bars():
+def fetch_5min_bars(**context):
+    dag_run = context.get("dag_run")
+    if dag_run is not None and dag_run.run_type == "scheduled":
+        now_ist = datetime.now(IST).time()
+        if not (NSE_OPEN <= now_ist <= NSE_CLOSE):
+            raise AirflowSkipException(
+                f"Outside NSE trading hours (09:15-15:30 IST); current IST time is {now_ist:%H:%M}"
+            )
+
     frames = []
     for ticker in BANK_TICKERS:
         bars = yf.download(
@@ -36,20 +50,24 @@ def fetch_5min_bars():
             threads=False,
         )
         if bars.empty:
-            raise ValueError(f"No 5-minute price data returned for {ticker}")
+            continue
 
         bars = normalize_yfinance_frame(bars, ticker, time_column="timestamp")
         if "timestamp" not in bars.columns or "close" not in bars.columns:
-            raise ValueError(f"{ticker} 5-minute data is missing timestamp or close")
+            continue
         bars["timestamp"] = pd.to_datetime(bars["timestamp"], utc=True)
         bars["price"] = pd.to_numeric(bars["close"], errors="coerce")
         bars["volume"] = pd.to_numeric(bars["volume"], errors="coerce").astype("Int64")
         bars = bars.dropna(subset=["timestamp", "price"])
-        frames.append(bars[["timestamp", "symbol", "price", "volume"]])
+        if not bars.empty:
+            frames.append(bars[["timestamp", "symbol", "price", "volume"]])
+
+    if not frames:
+        raise AirflowSkipException("Yahoo Finance returned no 5-minute bars (market holiday or closed)")
 
     dataframe = pd.concat(frames, ignore_index=True)
     if dataframe.empty:
-        raise ValueError("Yahoo Finance returned no usable 5-minute bars")
+        raise AirflowSkipException("Yahoo Finance returned no usable 5-minute bars")
 
     postgres = PostgresHook(postgres_conn_id="stock_pipeline_postgres")
     replace_table(
@@ -101,6 +119,10 @@ def append_to_postgres():
         """,
         dataframe_records(dataframe),
     )
+    run_sql_statements(
+        postgres,
+        ["DELETE FROM banking_live_prices WHERE timestamp < NOW() - INTERVAL '30 days'"],
+    )
 
 
 def export_live_csv():
@@ -121,7 +143,7 @@ with DAG(
     dag_id="banking_live_dag",
     default_args=DEFAULT_ARGS,
     start_date=datetime(2025, 1, 1),
-    schedule_interval="*/5 4-9 * * 1-5",
+    schedule_interval="*/5 3-9 * * 1-5",
     catchup=False,
     max_active_runs=1,
     tags=["banking", "micro-batch", "live"],

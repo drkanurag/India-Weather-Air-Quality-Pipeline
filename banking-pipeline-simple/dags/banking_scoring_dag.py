@@ -10,6 +10,7 @@ from pipeline_utils import (
     run_sql_statements,
     save_dataframe,
     score_feature_snapshot,
+    upsert_table,
     utc_today,
 )
 
@@ -32,11 +33,11 @@ def score_latest_rows():
     )
     scores = score_feature_snapshot(latest)
 
+    today = utc_today()
     replace_table(
         postgres,
         """
-        DROP TABLE IF EXISTS banking_stock_scores;
-        CREATE TABLE banking_stock_scores (
+        CREATE TABLE IF NOT EXISTS banking_stock_scores (
             symbol TEXT PRIMARY KEY,
             final_score INTEGER NOT NULL CHECK (final_score BETWEEN 0 AND 9),
             trend_score INTEGER NOT NULL,
@@ -49,6 +50,7 @@ def score_latest_rows():
             beta DOUBLE PRECISION,
             close DOUBLE PRECISION
         );
+        TRUNCATE TABLE banking_stock_scores;
         """,
         """
         INSERT INTO banking_stock_scores
@@ -58,7 +60,49 @@ def score_latest_rows():
         """,
         dataframe_records(scores),
     )
-    save_dataframe(scores, f"scores/banking_scores_{utc_today()}.csv")
+
+    history = scores.copy()
+    history.insert(0, "run_date", today)
+    upsert_table(
+        postgres,
+        """
+        CREATE TABLE IF NOT EXISTS banking_score_history (
+            run_date DATE NOT NULL,
+            symbol TEXT NOT NULL,
+            final_score INTEGER NOT NULL CHECK (final_score BETWEEN 0 AND 9),
+            trend_score INTEGER NOT NULL,
+            momentum_score INTEGER NOT NULL,
+            volume_score INTEGER NOT NULL,
+            valuation_score INTEGER NOT NULL,
+            risk_score INTEGER NOT NULL,
+            pullback_score INTEGER NOT NULL,
+            pe_ratio DOUBLE PRECISION,
+            beta DOUBLE PRECISION,
+            close DOUBLE PRECISION,
+            PRIMARY KEY (run_date, symbol)
+        );
+        """,
+        """
+        INSERT INTO banking_score_history
+            (run_date, symbol, final_score, trend_score, momentum_score,
+             volume_score, valuation_score, risk_score, pullback_score,
+             pe_ratio, beta, close)
+        VALUES %s
+        ON CONFLICT (run_date, symbol) DO UPDATE SET
+            final_score = EXCLUDED.final_score,
+            trend_score = EXCLUDED.trend_score,
+            momentum_score = EXCLUDED.momentum_score,
+            volume_score = EXCLUDED.volume_score,
+            valuation_score = EXCLUDED.valuation_score,
+            risk_score = EXCLUDED.risk_score,
+            pullback_score = EXCLUDED.pullback_score,
+            pe_ratio = EXCLUDED.pe_ratio,
+            beta = EXCLUDED.beta,
+            close = EXCLUDED.close
+        """,
+        dataframe_records(history),
+    )
+    save_dataframe(scores, f"scores/banking_scores_{today}.csv")
 
 
 def build_latest_snapshot():
@@ -66,15 +110,38 @@ def build_latest_snapshot():
     run_sql_statements(
         postgres,
         [
-            "DROP TABLE IF EXISTS banking_dashboard_latest",
             """
-            CREATE TABLE banking_dashboard_latest AS
+            CREATE TABLE IF NOT EXISTS banking_dashboard_latest (
+                date DATE NOT NULL,
+                symbol TEXT PRIMARY KEY,
+                close DOUBLE PRECISION,
+                volume BIGINT,
+                price_change_pct DOUBLE PRECISION,
+                ma20 DOUBLE PRECISION,
+                ma30 DOUBLE PRECISION,
+                rsi DOUBLE PRECISION,
+                macd DOUBLE PRECISION,
+                volatility_20d DOUBLE PRECISION,
+                drawdown_pct DOUBLE PRECISION,
+                volume_spike_ratio DOUBLE PRECISION,
+                pe_ratio DOUBLE PRECISION,
+                market_cap BIGINT,
+                beta DOUBLE PRECISION,
+                eps DOUBLE PRECISION,
+                trend_signal INTEGER,
+                momentum_flag INTEGER,
+                volume_flag INTEGER,
+                final_score INTEGER NOT NULL
+            )
+            """,
+            "TRUNCATE TABLE banking_dashboard_latest",
+            """
+            INSERT INTO banking_dashboard_latest
             SELECT DISTINCT ON (f.symbol) f.*, s.final_score
             FROM banking_features_final AS f
             JOIN banking_stock_scores AS s USING (symbol)
             ORDER BY f.symbol, f.date DESC
             """,
-            "ALTER TABLE banking_dashboard_latest ADD PRIMARY KEY (symbol)",
         ],
     )
 
@@ -90,14 +157,37 @@ def build_top_picks():
     run_sql_statements(
         postgres,
         [
-            "DROP TABLE IF EXISTS banking_dashboard_top_picks",
             """
-            CREATE TABLE banking_dashboard_top_picks AS
+            CREATE TABLE IF NOT EXISTS banking_dashboard_top_picks (
+                date DATE NOT NULL,
+                symbol TEXT PRIMARY KEY,
+                close DOUBLE PRECISION,
+                volume BIGINT,
+                price_change_pct DOUBLE PRECISION,
+                ma20 DOUBLE PRECISION,
+                ma30 DOUBLE PRECISION,
+                rsi DOUBLE PRECISION,
+                macd DOUBLE PRECISION,
+                volatility_20d DOUBLE PRECISION,
+                drawdown_pct DOUBLE PRECISION,
+                volume_spike_ratio DOUBLE PRECISION,
+                pe_ratio DOUBLE PRECISION,
+                market_cap BIGINT,
+                beta DOUBLE PRECISION,
+                eps DOUBLE PRECISION,
+                trend_signal INTEGER,
+                momentum_flag INTEGER,
+                volume_flag INTEGER,
+                final_score INTEGER NOT NULL
+            )
+            """,
+            "TRUNCATE TABLE banking_dashboard_top_picks",
+            """
+            INSERT INTO banking_dashboard_top_picks
             SELECT * FROM banking_dashboard_latest
             ORDER BY final_score DESC, symbol
-            LIMIT 10
+            LIMIT 5
             """,
-            "ALTER TABLE banking_dashboard_top_picks ADD PRIMARY KEY (symbol)",
         ],
     )
 

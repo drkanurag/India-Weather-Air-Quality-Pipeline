@@ -58,6 +58,7 @@ class PipelineUtilsTests(unittest.TestCase):
         self.assertFalse(indicators.empty)
         self.assertTrue((indicators["rsi"] == 50.0).all())
         self.assertTrue((indicators["drawdown_pct"] == 0.0).all())
+        self.assertTrue((indicators["volatility_20d"] == 0.0).all())
 
     def test_scoring_rules_and_missing_fundamentals(self):
         df = pd.DataFrame(
@@ -125,19 +126,40 @@ class DagStructureTests(unittest.TestCase):
         dagbag = DagBag(dag_folder=str(DAGS_DIR), include_examples=False)
         self.assertEqual(dagbag.import_errors, {})
 
-        expected_tasks = {
-            "banking_ingestion_dag": ["fetch_daily_prices", "fetch_fundamentals", "load_to_postgres"],
-            "banking_features_dag": ["compute_indicators", "join_fundamentals", "add_trend_flags", "load_and_export"],
-            "banking_scoring_dag": ["score_latest_rows", "build_latest_snapshot", "build_top_picks", "load_and_export"],
-            "banking_live_dag": ["fetch_5min_bars", "append_to_postgres", "export_live_csv"],
-            "banking_master_pipeline_dag": ["trigger_ingestion", "trigger_features", "trigger_scoring"],
+        expected_edges = {
+            "banking_ingestion_dag": [
+                ("fetch_daily_prices", "load_to_postgres"),
+                ("fetch_fundamentals", "load_to_postgres"),
+            ],
+            "banking_features_dag": [
+                ("compute_indicators", "join_fundamentals"),
+                ("join_fundamentals", "add_trend_flags"),
+                ("add_trend_flags", "load_and_export"),
+            ],
+            "banking_scoring_dag": [
+                ("score_latest_rows", "build_latest_snapshot"),
+                ("build_latest_snapshot", "build_top_picks"),
+                ("build_top_picks", "load_and_export"),
+            ],
+            "banking_live_dag": [
+                ("fetch_5min_bars", "append_to_postgres"),
+                ("append_to_postgres", "export_live_csv"),
+            ],
+            "banking_master_pipeline_dag": [
+                ("trigger_ingestion", "trigger_features"),
+                ("trigger_features", "trigger_scoring"),
+            ],
         }
-        self.assertEqual(set(dagbag.dags.keys()), set(expected_tasks.keys()))
+        self.assertEqual(set(dagbag.dags.keys()), set(expected_edges.keys()))
 
-        for dag_id, task_ids in expected_tasks.items():
+        for dag_id, edges in expected_edges.items():
             dag = dagbag.dags[dag_id]
-            for upstream, downstream in zip(task_ids, task_ids[1:]):
+            for upstream, downstream in edges:
                 self.assertIn(downstream, dag.get_task(upstream).downstream_task_ids)
+
+        master_dag = dagbag.dags["banking_master_pipeline_dag"]
+        for task in master_dag.tasks:
+            self.assertIsNotNone(task.execution_timeout)
 
 
 if __name__ == "__main__":

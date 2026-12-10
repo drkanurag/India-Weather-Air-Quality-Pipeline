@@ -203,8 +203,7 @@ def compute_symbol_indicators(prices):
         ema12 = group["close"].ewm(span=12, adjust=False).mean()
         ema26 = group["close"].ewm(span=26, adjust=False).mean()
         group["macd"] = ema12 - ema26
-        group["hl_range_pct"] = (group["high"] - group["low"]) / group["close"] * 100
-        group["volatility_20d"] = group["hl_range_pct"].rolling(20).mean()
+        group["volatility_20d"] = group["price_change_pct"].rolling(20).std()
         group["avg_volume_20d"] = group["volume"].rolling(20).mean()
         group["volume_spike_ratio"] = group["volume"] / group["avg_volume_20d"]
         rolling_max = group["close"].rolling(30).max()

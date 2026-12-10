@@ -104,8 +104,7 @@ def load_to_postgres(**context):
     replace_table(
         postgres,
         """
-        DROP TABLE IF EXISTS banking_raw_prices;
-        CREATE TABLE banking_raw_prices (
+        CREATE TABLE IF NOT EXISTS banking_raw_prices (
             date DATE NOT NULL,
             symbol TEXT NOT NULL,
             open DOUBLE PRECISION,
@@ -115,6 +114,7 @@ def load_to_postgres(**context):
             volume BIGINT,
             PRIMARY KEY (date, symbol)
         );
+        TRUNCATE TABLE banking_raw_prices;
         """,
         """
         INSERT INTO banking_raw_prices
@@ -126,14 +126,14 @@ def load_to_postgres(**context):
     replace_table(
         postgres,
         """
-        DROP TABLE IF EXISTS banking_fundamentals;
-        CREATE TABLE banking_fundamentals (
+        CREATE TABLE IF NOT EXISTS banking_fundamentals (
             symbol TEXT PRIMARY KEY,
             pe_ratio DOUBLE PRECISION,
             market_cap BIGINT,
             beta DOUBLE PRECISION,
             eps DOUBLE PRECISION
         );
+        TRUNCATE TABLE banking_fundamentals;
         """,
         """
         INSERT INTO banking_fundamentals
@@ -165,4 +165,4 @@ with DAG(
         python_callable=load_to_postgres,
     )
 
-    fetch_prices_task >> fetch_fundamentals_task >> load_to_postgres_task
+    [fetch_prices_task, fetch_fundamentals_task] >> load_to_postgres_task

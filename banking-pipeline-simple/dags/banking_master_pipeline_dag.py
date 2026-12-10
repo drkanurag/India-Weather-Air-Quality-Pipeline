@@ -25,18 +25,21 @@ with DAG(
         trigger_dag_id="banking_ingestion_dag",
         wait_for_completion=True,
         poke_interval=30,
+        execution_timeout=timedelta(minutes=15),
     )
     trigger_features = TriggerDagRunOperator(
         task_id="trigger_features",
         trigger_dag_id="banking_features_dag",
         wait_for_completion=True,
         poke_interval=30,
+        execution_timeout=timedelta(minutes=15),
     )
     trigger_scoring = TriggerDagRunOperator(
         task_id="trigger_scoring",
         trigger_dag_id="banking_scoring_dag",
         wait_for_completion=True,
         poke_interval=30,
+        execution_timeout=timedelta(minutes=15),
     )
 
     trigger_ingestion >> trigger_features >> trigger_scoring
