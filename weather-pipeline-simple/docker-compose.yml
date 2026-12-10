@@ -3,15 +3,26 @@ x-airflow-common: &airflow-common
   image: weather-airflow-simple:2.9.2
   environment: &airflow-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/airflow
-    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'False'
     # Connection used by every DAG (PostgresHook conn id: weather_pipeline_postgres)
     AIRFLOW_CONN_WEATHER_PIPELINE_POSTGRES: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/weather_pipeline_db
+    PIPELINE_CITIES_FILE: /opt/airflow/config/cities.json
+    PIPELINE_ALERTS_ENABLED: ${PIPELINE_ALERTS_ENABLED:-false}
+    PIPELINE_ALERT_EMAILS: ${PIPELINE_ALERT_EMAILS:-}
+    AIRFLOW__SMTP__SMTP_HOST: ${AIRFLOW__SMTP__SMTP_HOST:-}
+    AIRFLOW__SMTP__SMTP_PORT: ${AIRFLOW__SMTP__SMTP_PORT:-587}
+    AIRFLOW__SMTP__SMTP_STARTTLS: ${AIRFLOW__SMTP__SMTP_STARTTLS:-True}
+    AIRFLOW__SMTP__SMTP_SSL: ${AIRFLOW__SMTP__SMTP_SSL:-False}
+    AIRFLOW__SMTP__SMTP_USER: ${AIRFLOW__SMTP__SMTP_USER:-}
+    AIRFLOW__SMTP__SMTP_PASSWORD: ${AIRFLOW__SMTP__SMTP_PASSWORD:-}
+    AIRFLOW__SMTP__SMTP_MAIL_FROM: ${AIRFLOW__SMTP__SMTP_MAIL_FROM:-}
   volumes:
     - ./dags:/opt/airflow/dags
+    - ./config:/opt/airflow/config:ro
     - ./logs:/opt/airflow/logs
     - ./plugins:/opt/airflow/plugins
     - ./data:/opt/airflow/data
@@ -26,13 +37,15 @@ services:
     image: postgres:15-alpine
     container_name: postgres
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: airflow
+      METABASE_ANALYTICS_USER: ${METABASE_ANALYTICS_USER:-metabase_ro}
+      METABASE_ANALYTICS_PASSWORD: ${METABASE_ANALYTICS_PASSWORD:-}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./initdb:/docker-entrypoint-initdb.d:ro
-    ports: ["5433:5432"]
+    ports: ["127.0.0.1:5433:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
       interval: 10s
@@ -50,7 +63,7 @@ services:
       - |
         airflow db migrate &&
         if ! airflow users list 2>/dev/null | grep -qw "admin"; then
-          airflow users create --username admin --password "${AIRFLOW_ADMIN_PASSWORD}" \
+          airflow users create --username admin --password "${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}" \
             --firstname Admin --lastname User --role Admin --email admin@example.com
         fi
     user: "50000:0"
@@ -59,7 +72,7 @@ services:
     <<: *airflow-common
     container_name: airflow-webserver
     command: webserver
-    ports: ["8081:8080"]
+    ports: ["127.0.0.1:8081:8080"]
     healthcheck:
       test: ["CMD-SHELL", "curl --fail -s http://localhost:8080/health || exit 1"]
       interval: 15s
@@ -89,7 +102,7 @@ services:
   metabase:
     image: metabase/metabase:v0.50.32
     container_name: metabase
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]
     environment:
       MB_DB_TYPE: postgres
       MB_DB_DBNAME: metabase
