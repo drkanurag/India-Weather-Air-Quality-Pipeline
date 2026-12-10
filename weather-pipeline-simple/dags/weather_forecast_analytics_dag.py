@@ -14,6 +14,7 @@ from analytics_utils import (
 from pipeline_utils import (
     WEATHER_ENDPOINT,
     dataframe_records,
+    ensure_readonly_analytics_role,
     fetch_open_meteo_with_metrics,
     ist_today,
     record_api_metrics,
@@ -127,6 +128,8 @@ def run_pm25_forecast_and_anomalies():
                 predicted_pm25 = EXCLUDED.predicted_pm25,
                 persistence_baseline_pm25 = EXCLUDED.persistence_baseline_pm25,
                 model_name = EXCLUDED.model_name,
+                train_rows = EXCLUDED.train_rows,
+                test_rows = EXCLUDED.test_rows,
                 model_mae = EXCLUDED.model_mae,
                 model_rmse = EXCLUDED.model_rmse,
                 baseline_mae = EXCLUDED.baseline_mae,
@@ -172,6 +175,7 @@ def run_pm25_forecast_and_anomalies():
 
 def export_analytics_csv():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+    ensure_readonly_analytics_role(postgres)
     today = ist_today()
     forecast_df = postgres.get_pandas_df(
         "SELECT * FROM weather_7d_forecast ORDER BY city, forecast_date"

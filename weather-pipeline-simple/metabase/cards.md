@@ -111,7 +111,11 @@ ORDER BY risk_score DESC NULLS LAST, city;
 ```sql
 SELECT observed_at, city, temperature_2m
 FROM weather_live_readings
-WHERE observed_at >= (SELECT MAX(observed_at) FROM weather_live_readings) - INTERVAL '24 hours'
+WHERE observed_at >= (
+    SELECT MAX(observed_at) FROM weather_live_readings WHERE NOT is_stale_or_mismatched
+) - INTERVAL '24 hours'
+  AND NOT is_stale_or_mismatched
+  AND temperature_2m IS NOT NULL
   [[AND {{city}}]]
 ORDER BY observed_at, city;
 ```
@@ -131,7 +135,11 @@ ORDER BY observation_date, city;
 ```sql
 SELECT observed_at, city, us_aqi
 FROM weather_live_readings
-WHERE observed_at >= (SELECT MAX(observed_at) FROM weather_live_readings) - INTERVAL '24 hours'
+WHERE observed_at >= (
+    SELECT MAX(observed_at) FROM weather_live_readings WHERE NOT is_stale_or_mismatched
+) - INTERVAL '24 hours'
+  AND NOT is_stale_or_mismatched
+  AND us_aqi IS NOT NULL
   [[AND {{city}}]]
 ORDER BY observed_at, city;
 ```
@@ -176,15 +184,24 @@ GROUP BY risk_category
 ORDER BY city_count DESC;
 ```
 
-### 12. City-wise weekly pollution intensity (`pivot` heatmap equivalent)
+### 12. City-wise weekly pollution intensity (`table` weekly matrix)
 - **Filter mapping**: `{{city}}` -> `weather_features_final.city`, `{{date_range}}` -> `weather_features_final.date`, `{{aqi_category}}` -> `weather_features_final.aqi_category`.
 ```sql
-SELECT city, TO_CHAR(date, 'IYYY-"W"IW') AS iso_week,
-       ROUND(AVG(aqi_max)::numeric, 1) AS avg_max_us_aqi
-FROM weather_features_final
+WITH weekly_anchor AS (
+    SELECT DATE_TRUNC('week', MAX(date))::date AS current_week
+    FROM weather_features_final
+)
+SELECT f.city,
+       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '21 days' THEN f.aqi_max END)::numeric, 1) AS week_3_ago_aqi,
+       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '14 days' THEN f.aqi_max END)::numeric, 1) AS week_2_ago_aqi,
+       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '7 days' THEN f.aqi_max END)::numeric, 1) AS last_week_aqi,
+       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week THEN f.aqi_max END)::numeric, 1) AS current_week_aqi,
+       ROUND(AVG(f.aqi_max)::numeric, 1) AS overall_avg_max_us_aqi
+FROM weather_features_final AS f
+CROSS JOIN weekly_anchor AS a
 WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]] [[AND {{aqi_category}}]]
-GROUP BY city, iso_week
-ORDER BY city, iso_week;
+GROUP BY f.city
+ORDER BY overall_avg_max_us_aqi DESC NULLS LAST, f.city;
 ```
 
 ---
@@ -195,7 +212,8 @@ ORDER BY city, iso_week;
 - **Filter mapping**: `{{city}}` -> `data_quality_reports.city`, `{{date_range}}` -> `data_quality_reports.report_date`.
 ```sql
 SELECT report_date, dataset_name, city, completeness_pct,
-       missing_values_count, duplicate_records_count,
+       missing_values_count, missing_dates_count, missing_observations_count,
+       duplicate_records_count, ingestion_duplicates_detected,
        out_of_range_count, quality_status, notes
 FROM data_quality_reports
 WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]]
@@ -217,7 +235,8 @@ ORDER BY kpi_name;
 SELECT DISTINCT ON (city) city,
        weather_observed_at AT TIME ZONE 'Asia/Kolkata' AS weather_ist,
        air_quality_observed_at AT TIME ZONE 'Asia/Kolkata' AS aq_ist,
-       timestamp_diff_minutes, sync_status, is_stale_or_mismatched
+       timestamp_diff_minutes, sync_status, is_stale_or_mismatched,
+       invalid_values_count
 FROM weather_live_readings
 WHERE 1=1 [[AND {{city}}]]
 ORDER BY city, observed_at DESC;

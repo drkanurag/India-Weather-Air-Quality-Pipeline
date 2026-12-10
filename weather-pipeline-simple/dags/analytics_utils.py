@@ -99,13 +99,28 @@ def forecast_pm25_next_day(features_df, min_rows=20, cities=None):
     outputs = []
 
     for city_name, group in features_df.groupby("city", sort=True):
-        g = group.sort_values("date").copy()
-        doy = pd.to_datetime(g["date"]).dt.dayofyear.astype(float)
+        g = group.copy()
+        g["date"] = pd.to_datetime(g["date"]).dt.normalize()
+        g = g.sort_values("date").drop_duplicates(subset=["date"], keep="last")
+        if "data_completeness_pct" in g.columns:
+            comp = pd.to_numeric(g["data_completeness_pct"], errors="coerce")
+            g = g[comp >= 75.0].copy()
+        if "pm25_mean" in g.columns:
+            pm = pd.to_numeric(g["pm25_mean"], errors="coerce")
+            g = g[pm.notna() & (pm >= 0.0)].copy()
+        if g.empty:
+            continue
+
+        # Reindex to consecutive calendar dates before shift(-1) so targets never jump across missing days.
+        full_dates = pd.date_range(g["date"].min(), g["date"].max(), freq="D")
+        g = g.set_index("date").reindex(full_dates).rename_axis("date").reset_index()
+
+        doy = g["date"].dt.dayofyear.astype(float)
         g["doy_sin"] = np.sin(2.0 * np.pi * doy / 365.25)
         g["doy_cos"] = np.cos(2.0 * np.pi * doy / 365.25)
-        g["target_next_pm25"] = g["pm25_mean"].shift(-1)
-        g["baseline_pred"] = g["pm25_mean"]
-        g["baseline_7d_pred"] = g["pm25_7d_avg"]
+        g["target_next_pm25"] = pd.to_numeric(g["pm25_mean"], errors="coerce").shift(-1)
+        g["baseline_pred"] = pd.to_numeric(g["pm25_mean"], errors="coerce")
+        g["baseline_7d_pred"] = pd.to_numeric(g["pm25_7d_avg"], errors="coerce")
 
         active_cols = list(core_cols)
         for opt in optional_cols:
@@ -191,7 +206,18 @@ def detect_environmental_anomalies(features_df, z_threshold=2.5, window_days=21)
     anomalies = []
 
     for city_name, group in features_df.groupby("city", sort=True):
-        g = group.sort_values("date").copy()
+        g = group.copy()
+        g["date"] = pd.to_datetime(g["date"]).dt.normalize()
+        g = g.sort_values("date").drop_duplicates(subset=["date"], keep="last")
+        if "data_completeness_pct" in g.columns:
+            comp = pd.to_numeric(g["data_completeness_pct"], errors="coerce")
+            g = g[comp >= 75.0].copy()
+        if g.empty:
+            continue
+
+        full_dates = pd.date_range(g["date"].min(), g["date"].max(), freq="D")
+        g = g.set_index("date").reindex(full_dates).rename_axis("date").reset_index()
+
         for metric, min_scale in scale_floors.items():
             if metric not in g.columns:
                 continue
@@ -211,7 +237,7 @@ def detect_environmental_anomalies(features_df, z_threshold=2.5, window_days=21)
                 z_val = float(z_scores.loc[idx])
                 anomalies.append(
                     {
-                        "date": row["date"],
+                        "date": row["date"].date() if hasattr(row["date"], "date") else row["date"],
                         "city": city_name,
                         "metric_name": metric,
                         "observed_value": round(float(series.loc[idx]), 2),

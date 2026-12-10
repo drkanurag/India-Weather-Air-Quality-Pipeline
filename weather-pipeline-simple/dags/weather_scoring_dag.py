@@ -14,6 +14,7 @@ from pipeline_utils import (
     compute_kpis_from_frames,
     dataframe_records,
     ensure_city_score_history_schema,
+    ensure_readonly_analytics_role,
     ist_today,
     replace_table,
     run_sql_statements,
@@ -53,12 +54,12 @@ CREATE TABLE IF NOT EXISTS city_risk_scores (
     risk_category TEXT NOT NULL,
     score_status TEXT NOT NULL,
     score_confidence TEXT NOT NULL,
-    data_completeness_pct DOUBLE PRECISION NOT NULL,
-    aqi_points INTEGER NOT NULL,
-    pm25_trend_points INTEGER NOT NULL,
-    heat_points INTEGER NOT NULL,
-    rain_points INTEGER NOT NULL,
-    humidity_points INTEGER NOT NULL,
+    data_completeness_pct DOUBLE PRECISION,
+    aqi_points INTEGER,
+    pm25_trend_points INTEGER,
+    heat_points INTEGER,
+    rain_points INTEGER,
+    humidity_points INTEGER,
     contributing_factors TEXT NOT NULL,
     aqi_max DOUBLE PRECISION,
     pm25_mean DOUBLE PRECISION,
@@ -78,6 +79,12 @@ ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS risk_category TEXT;
 ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS score_status TEXT;
 ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS score_confidence TEXT;
 ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS data_completeness_pct DOUBLE PRECISION;
+ALTER TABLE city_risk_scores ALTER COLUMN data_completeness_pct DROP NOT NULL;
+ALTER TABLE city_risk_scores ALTER COLUMN aqi_points DROP NOT NULL;
+ALTER TABLE city_risk_scores ALTER COLUMN pm25_trend_points DROP NOT NULL;
+ALTER TABLE city_risk_scores ALTER COLUMN heat_points DROP NOT NULL;
+ALTER TABLE city_risk_scores ALTER COLUMN rain_points DROP NOT NULL;
+ALTER TABLE city_risk_scores ALTER COLUMN humidity_points DROP NOT NULL;
 ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS contributing_factors TEXT;
 ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS run_date DATE;
 """
@@ -282,10 +289,35 @@ def compute_pipeline_kpis():
             LOGGER.warning("KPI query fallback to empty DataFrame (%s): %s", sql[:40], exc)
             return pd.DataFrame()
 
-    api_df = _safe_query("SELECT success FROM pipeline_api_metrics WHERE recorded_at >= NOW() - INTERVAL '7 days'")
-    dq_df = _safe_query(f"SELECT completeness_pct, duplicate_records_count FROM data_quality_reports WHERE report_date = '{today.isoformat()}'::date")
+    api_df = _safe_query(
+        """
+        SELECT recorded_at, dag_id, dataset_name, success
+        FROM pipeline_api_metrics
+        WHERE recorded_at >= NOW() - INTERVAL '7 days'
+        """
+    )
+    dq_df = _safe_query(
+        f"""
+        SELECT completeness_pct, duplicate_records_count,
+               COALESCE(ingestion_duplicates_detected, 0) AS ingestion_duplicates_detected
+        FROM data_quality_reports
+        WHERE report_date = '{today.isoformat()}'::date
+        """
+    )
     if dq_df.empty:
-        dq_df = _safe_query("SELECT completeness_pct, duplicate_records_count FROM data_quality_reports ORDER BY report_date DESC LIMIT 16")
+        dq_df = _safe_query(
+            """
+            SELECT completeness_pct, duplicate_records_count,
+                   COALESCE(ingestion_duplicates_detected, 0) AS ingestion_duplicates_detected
+            FROM data_quality_reports
+            ORDER BY report_date DESC
+            LIMIT 16
+            """
+        )
+    if dq_df.empty:
+        dq_df = _safe_query(
+            "SELECT completeness_pct, duplicate_records_count FROM data_quality_reports ORDER BY report_date DESC LIMIT 16"
+        )
     features_df = _safe_query("SELECT date, city FROM weather_features_final")
     scores_df = _safe_query("SELECT city, risk_score, score_status FROM city_risk_scores")
     live_df = _safe_query("SELECT observed_at, city, is_stale_or_mismatched FROM weather_live_readings WHERE observed_at >= NOW() - INTERVAL '24 hours'")
@@ -341,6 +373,7 @@ def compute_pipeline_kpis():
         dataframe_records(kpi_df[cols]),
     )
     LOGGER.info("Recorded %s KPI metrics for run_date=%s", len(kpi_df), today)
+    ensure_readonly_analytics_role(postgres)
 
 
 def load_and_export():

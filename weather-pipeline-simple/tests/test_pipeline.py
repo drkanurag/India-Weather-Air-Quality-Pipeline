@@ -41,6 +41,7 @@ from pipeline_utils import (  # noqa: E402
     compute_kpis_from_frames,
     dataframe_records,
     deduplicate_hourly_frame,
+    ensure_city_score_history_schema,
     fetch_open_meteo_json,
     fetch_open_meteo_with_metrics,
     load_cities,
@@ -51,6 +52,7 @@ from pipeline_utils import (  # noqa: E402
     score_historical_cities,
     synchronize_live_readings,
     upsert_table,
+    validate_and_clean_live_frame,
     validate_hourly_dataset,
 )
 from setup_metabase import (  # noqa: E402
@@ -226,16 +228,52 @@ class PipelineUtilsTests(unittest.TestCase):
             WEATHER_HOURLY_VARS,
             now_ist=now_ist,
             today_ist=today_ist,
+            expected_days=1,
+            ingestion_duplicates_detected=3,
         )
         self.assertEqual(summary["duplicate_records_count"], 1)
+        self.assertEqual(summary["ingestion_duplicates_detected"], 3)
         self.assertEqual(summary["out_of_range_count"], 1)
         self.assertEqual(summary["future_timestamp_count"], 1)
         self.assertEqual(summary["quality_status"], "CRITICAL_FAIL")
         self.assertEqual(len(report_df), 8)
 
+        # Full 60-day calendar expectation detects missing dates even if only 1 day is present.
+        cal_report, cal_summary = validate_hourly_dataset(
+            raw_df,
+            "weather_raw_hourly",
+            WEATHER_HOURLY_VARS,
+            now_ist=now_ist,
+            today_ist=today_ist,
+        )
+        self.assertEqual(cal_summary["missing_dates_count"], 59 * 8)
+        self.assertEqual(int(cal_report["expected_complete_day_rows"].sum()), 60 * 24 * 8)
+        self.assertLess(cal_summary["completeness_pct"], 5.0)
+        self.assertEqual(cal_summary["quality_status"], "CRITICAL_FAIL")
+
         deduped, dup_count = deduplicate_hourly_frame(raw_df)
         self.assertEqual(dup_count, 1)
         self.assertEqual(len(deduped), len(raw_df) - 1)
+
+        live_raw = pd.DataFrame(
+            [
+                {
+                    "observed_at": datetime(2026, 12, 10, 11, 45, tzinfo=IST),
+                    "city": "Delhi",
+                    **{k: (1012.0 if k == "surface_pressure" else 25.0) for k in WEATHER_CURRENT_VARS},
+                },
+                {
+                    "observed_at": datetime(2026, 12, 10, 11, 45, tzinfo=IST),
+                    "city": "Delhi",
+                    **{k: (1012.0 if k == "surface_pressure" else (99.0 if k == "temperature_2m" else 25.0)) for k in WEATHER_CURRENT_VARS},
+                },
+            ]
+        )
+        live_cleaned, live_dups = validate_and_clean_live_frame(live_raw, WEATHER_CURRENT_VARS)
+        self.assertEqual(live_dups, 1)
+        self.assertEqual(len(live_cleaned), 1)
+        self.assertEqual(int(live_cleaned.iloc[0]["invalid_values_count"]), 1)
+        self.assertTrue(pd.isna(live_cleaned.iloc[0]["temperature_2m"]))
 
     def test_timestamp_synchronisation_tolerance_and_stale_flagging(self):
         ref_now = datetime(2026, 12, 10, 12, 0, tzinfo=IST)
@@ -453,6 +491,19 @@ class PipelineUtilsTests(unittest.TestCase):
                 },
                 {
                     "date": date(2026, 12, 9),
+                    "city": "MissingRain",
+                    "aqi_max": 120.0,
+                    "pm25_mean": 45.0,
+                    "apparent_temp_max": 30.0,
+                    "rain_sum_mm": np.nan,
+                    "pm25_rising_flag": 0,
+                    "heat_level": 0,
+                    "rain_flag": np.nan,
+                    "humid_flag": 0,
+                    "data_completeness_pct": 100.0,
+                },
+                {
+                    "date": date(2026, 12, 9),
                     "city": "LowCompleteness",
                     "aqi_max": 40.0,
                     "pm25_mean": 15.0,
@@ -474,12 +525,36 @@ class PipelineUtilsTests(unittest.TestCase):
         self.assertTrue(pd.isna(scores.loc["MissingAqi", "risk_score"]))
         self.assertEqual(scores.loc["MissingAqi", "score_status"], "INSUFFICIENT_DATA")
         self.assertEqual(scores.loc["MissingAqi", "risk_category"], "Insufficient Data")
+        # Unavailable component (rain_flag=NaN) must remain missing (pd.NA), never zero-filled risk.
+        self.assertTrue(pd.isna(scores.loc["MissingRain", "rain_points"]))
+        self.assertTrue(pd.isna(scores.loc["MissingRain", "risk_score"]))
+        self.assertEqual(scores.loc["MissingRain", "score_status"], "INSUFFICIENT_DATA")
         self.assertTrue(pd.isna(scores.loc["LowCompleteness", "risk_score"]))
 
         hist = score_historical_cities(df)
-        self.assertEqual(len(hist), 4)
+        self.assertEqual(len(hist), 5)
         self.assertIn("observation_date", hist.columns)
         self.assertIn("run_date", hist.columns)
+
+    def test_legacy_score_history_migration_preserves_risk_category_without_fabricating_completeness(self):
+        mock_cursor = MagicMock()
+        # Simulate legacy schema columns & PK on run_date, city.
+        mock_cursor.fetchall.side_effect = [
+            [("run_date",), ("city",), ("risk_score",)],
+            [("run_date", "city_score_history_pkey"), ("city", "city_score_history_pkey")],
+        ]
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cursor
+        mock_hook = MagicMock()
+        mock_hook.get_conn.return_value = mock_conn
+
+        ensure_city_score_history_schema(mock_hook)
+        executed_sql = "\n".join(str(call.args[0]) for call in mock_cursor.execute.call_args_list)
+        self.assertIn("WHEN risk_score <= 2 THEN 'Low'", executed_sql)
+        self.assertIn("LEGACY_MIGRATED", executed_sql)
+        self.assertIn("COALESCE(score_confidence, 'Unknown')", executed_sql)
+        self.assertNotIn("COALESCE(data_completeness_pct, 100.0)", executed_sql)
+        mock_conn.commit.assert_called_once()
 
     def test_database_transactions_and_csv_export(self):
         mock_cursor = MagicMock()
@@ -507,23 +582,40 @@ class PipelineUtilsTests(unittest.TestCase):
                 self.assertEqual(loaded.loc[0, "city"], "Delhi")
 
     def test_kpi_calculation_accuracy(self):
-        api_df = pd.DataFrame({"success": [True, True, True, False]})
-        dq_df = pd.DataFrame({"completeness_pct": [96.0, 98.0], "duplicate_records_count": [0, 0]})
-        features_df = pd.DataFrame(
-            {"date": [date(2026, 12, 1) + timedelta(days=i) for i in range(60)], "city": ["Delhi"] * 60}
+        api_df = pd.DataFrame(
+            {
+                "recorded_at": [
+                    datetime(2026, 12, 10, 10, 0, tzinfo=IST),
+                    datetime(2026, 12, 10, 10, 15, tzinfo=IST),
+                    datetime(2026, 12, 10, 10, 30, tzinfo=IST),
+                    datetime(2026, 12, 10, 6, 0, tzinfo=IST),
+                ],
+                "dag_id": ["weather_live_dag", "weather_live_dag", "weather_live_dag", "weather_ingestion_dag"],
+                "dataset_name": ["weather_live", "weather_live", "weather_live", "weather_hourly"],
+                "success": [True, True, True, False],
+            }
         )
+        dq_df = pd.DataFrame(
+            {
+                "completeness_pct": [96.0, 98.0],
+                "duplicate_records_count": [0, 0],
+                "ingestion_duplicates_detected": [0, 0],
+            }
+        )
+        feat_rows = [
+            {"date": date(2026, 10, 12) + timedelta(days=i), "city": c["name"]}
+            for c in CITIES
+            for i in range(60)
+        ]
+        features_df = pd.DataFrame(feat_rows)
         scores_df = pd.DataFrame(
             [{"city": c["name"], "risk_score": 3, "score_status": "OK"} for c in CITIES]
         )
         live_df = pd.DataFrame(
             {
-                "observed_at": [
-                    datetime(2026, 12, 10, 10, 0, tzinfo=IST),
-                    datetime(2026, 12, 10, 10, 15, tzinfo=IST),
-                    datetime(2026, 12, 10, 10, 30, tzinfo=IST),
-                ],
-                "city": ["Delhi", "Delhi", "Delhi"],
-                "is_stale_or_mismatched": [False, False, False],
+                "observed_at": [datetime(2026, 12, 10, 10, 30, tzinfo=IST)],
+                "city": ["Delhi"],
+                "is_stale_or_mismatched": [False],
             }
         )
         kpis = compute_kpis_from_frames(
@@ -542,7 +634,20 @@ class PipelineUtilsTests(unittest.TestCase):
         self.assertEqual(kpis.loc["live_polling_interval_minutes", "actual_value"], 15.0)
         self.assertEqual(kpis.loc["live_timestamp_sync_health_pct", "actual_value"], 100.0)
         self.assertEqual(kpis.loc["duplicate_database_records", "actual_value"], 0.0)
+        self.assertEqual(kpis.loc["historical_data_coverage_days", "actual_value"], 60.0)
         self.assertEqual(kpis.loc["historical_data_coverage_days", "kpi_status"], "MET")
+
+        # Per-city partial historical coverage reports the minimum city coverage, not a fake global 60d pass.
+        partial_features = features_df[(features_df["city"] != "Pune") | (features_df["date"] >= date(2026, 12, 6))]
+        partial_kpis = compute_kpis_from_frames(
+            pd.DataFrame(), pd.DataFrame(), partial_features, pd.DataFrame(), pd.DataFrame(), run_date=date(2026, 12, 10)
+        ).set_index("kpi_name")
+        self.assertEqual(partial_kpis.loc["historical_data_coverage_days", "actual_value"], 5.0)
+        self.assertEqual(partial_kpis.loc["historical_data_coverage_days", "kpi_status"], "BELOW_TARGET")
+        # Unavailable KPIs must report NO_DATA (NaN), not 0 or MET.
+        self.assertEqual(partial_kpis.loc["api_ingestion_success_rate_pct", "kpi_status"], "NO_DATA")
+        self.assertTrue(pd.isna(partial_kpis.loc["api_ingestion_success_rate_pct", "actual_value"]))
+        self.assertEqual(partial_kpis.loc["live_polling_interval_minutes", "kpi_status"], "NO_DATA")
 
     def test_dataframe_records_converts_nulls_and_numpy_types(self):
         df = pd.DataFrame(
@@ -570,7 +675,14 @@ class PipelineUtilsTests(unittest.TestCase):
         cards = card_definitions(1, fake_field_ids)
         # 8 KPI cards + 12 core charts + 3 DQ cards + 1 Geo Map + 3 Analytics cards = 27 cards.
         self.assertEqual(len(cards), 27)
+        self.assertFalse(any(card["display"] == "pivot" for card in cards))
         self.assertTrue(any(card["display"] == "map" for card in cards))
+        live_cards = [c for c in cards if c["name"].startswith("5. ") or c["name"].startswith("7. ")]
+        for lc in live_cards:
+            self.assertIn("NOT is_stale_or_mismatched", lc["dataset_query"]["native"]["query"])
+        # Optional analytics cards are skipped cleanly when optional tables are absent.
+        core_only_cards = card_definitions(1, fake_field_ids, available_tables={"weather_features_final"})
+        self.assertEqual(len(core_only_cards), 24)
         param_ids = {p["id"] for p in dashboard_parameters()}
         self.assertEqual(param_ids, {"city-param", "date-param", "risk-cat-param", "aqi-cat-param"})
         for card in cards:
@@ -632,10 +744,30 @@ class PipelineUtilsTests(unittest.TestCase):
         self.assertFalse(anomalies.empty)
         self.assertIn("pm25_mean", set(anomalies["metric_name"]))
 
+        # Missing/incomplete calendar dates must not cause day t to pair with t+2 or leak incomplete observations.
+        gapped_rows = [
+            {
+                "date": date(2026, 11, 1) + timedelta(days=i),
+                "city": "Mumbai",
+                "pm25_mean": 40.0 + i,
+                "pm25_7d_avg": 45.0,
+                "temp_mean": 28.0,
+                "humidity_mean": 65.0,
+                "wind_max_kmh": 12.0,
+                "data_completeness_pct": 30.0 if i in (10, 20) else 100.0,
+            }
+            for i in range(30)
+            if i != 15
+        ]
+        gapped_preds = forecast_pm25_next_day(pd.DataFrame(gapped_rows), min_rows=10)
+        self.assertEqual(len(gapped_preds), 1)
+        # Out of 29 rows, i in (10, 20) are dropped for <75% completeness and i=15 is missing, breaking 6 consecutive pairs.
+        self.assertLess(int(gapped_preds.iloc[0]["train_rows"] + gapped_preds.iloc[0]["test_rows"]), 25)
+
     def test_end_to_end_pipeline_integration_flow(self):
         now_ist = datetime(2026, 12, 10, 12, 0, tzinfo=IST)
         today_ist = now_ist.date()
-        start = datetime(2026, 11, 10, 0, 0, tzinfo=IST)
+        start = datetime(2026, 10, 10, 0, 0, tzinfo=IST)
         hours = int((now_ist - start).total_seconds() // 3600) + 2
         times = [(start + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M") for h in range(hours)]
 
