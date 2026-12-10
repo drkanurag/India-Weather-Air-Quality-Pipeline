@@ -134,17 +134,17 @@ Open-Meteo APIs ──▶ [weather_ingestion_dag] ──▶ weather_raw_hourly +
 - **Multi-City Batching & Resilience**: Sends all configured cities (`config/cities.json`) in a single HTTP GET call (`timeout=30s`, `Retry(total=3, backoff_factor=1.0)` for HTTP `429, 500, 502, 503, 504`). Reads JSON error `reason` on HTTP `>= 400`, validates list length == city count, drops future hours `> now(Asia/Kolkata)`, preserves nulls as `NaN`/`NULL`, and logs every request (success/failure, status, latency ms, record count) to `pipeline_api_metrics`.
 
 ## 9. Database Architecture & Data Dictionary
-PostgreSQL runs two databases created by `initdb/01_create_databases.sql`: `weather_pipeline_db` (analytics warehouse) and `metabase` (Metabase settings). `initdb/02_create_readonly_user.sh` creates `metabase_ro` with read-only `SELECT` privileges (including `ALTER DEFAULT PRIVILEGES`). All table replacements use transactions (`CREATE TABLE IF NOT EXISTS` + `TRUNCATE` + `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` + `INSERT`) or `ON CONFLICT DO UPDATE` upserts.
+PostgreSQL runs two databases created by `initdb/01_create_databases.sql`: `weather_pipeline_db` (analytics warehouse) and `metabase` (Metabase settings). `initdb/02_create_readonly_user.sh` creates `metabase_ro` with read-only `SELECT` privileges (including `ALTER DEFAULT PRIVILEGES`), and `ensure_readonly_analytics_role` also ensures these read-only grants on existing upgraded deployments. Snapshot tables use atomic transactions (`CREATE TABLE IF NOT EXISTS` + `TRUNCATE` + `ALTER TABLE ...` + `INSERT`), while longitudinal tables (`weather_raw_hourly`, `air_quality_raw_hourly`, `weather_features_final`, `city_score_history`, `weather_live_readings`) use `ON CONFLICT DO UPDATE` upserts so multi-month history is preserved across refreshes.
 
 - **`weather_raw_hourly`** (`PK: observed_at, city`): `observed_at` (`TIMESTAMPTZ`), `city`, `temperature_2m`, `relative_humidity_2m`, `apparent_temperature`, `precipitation`, `wind_speed_10m`, `surface_pressure`, `cloud_cover`, `wind_gusts_10m`.
 - **`air_quality_raw_hourly`** (`PK: observed_at, city`): `observed_at` (`TIMESTAMPTZ`), `city`, `pm10`, `pm2_5`, `nitrogen_dioxide`, `ozone`, `us_aqi`, `carbon_monoxide`, `sulphur_dioxide`, `dust`, `uv_index`.
-- **`pipeline_api_metrics`** (`PK: recorded_at, dag_id, task_id, dataset_name`): `mode`, `endpoint`, `http_status`, `success`, `duration_ms`, `records_fetched`, `error_reason`.
-- **`data_quality_reports`** (`PK: report_date, dataset_name, city`): `total_rows`, `complete_day_rows`, `expected_complete_day_rows`, `completeness_pct`, `missing_values_count`, `duplicate_records_count`, `out_of_range_count`, `invalid_timestamp_count`, `future_timestamp_count`, `quality_status` (`PASS`/`WARN`/`CRITICAL_FAIL`), `notes`.
+- **`pipeline_api_metrics`** (`PK: recorded_at, dag_id, task_id, dataset_name`): `mode`, `endpoint`, `http_status`, `success`, `duration_ms`, `records_fetched`, `error_reason`, `duplicates_detected`.
+- **`data_quality_reports`** (`PK: report_date, dataset_name, city`): `total_rows`, `complete_day_rows`, `expected_complete_day_rows`, `completeness_pct`, `missing_values_count`, `missing_dates_count`, `missing_observations_count`, `duplicate_records_count`, `ingestion_duplicates_detected`, `out_of_range_count`, `invalid_timestamp_count`, `future_timestamp_count`, `quality_status` (`PASS`/`WARN`/`CRITICAL_FAIL`), `notes`.
 - **`weather_features_final`** (`PK: date, city`): `temp_mean`, `temp_max`, `temp_min`, `apparent_temp_max`, `humidity_mean`, `rain_sum_mm`, `wind_max_kmh`, `pm25_mean`, `pm10_mean`, `no2_mean`, `ozone_max`, `aqi_max`, `aqi_category`, `pm25_7d_avg`, `pm25_prev_7d_avg`, `pm25_rising_flag`, `heat_level`, `rain_flag`, `humid_flag`, `weather_obs_count`, `aq_obs_count`, `data_completeness_pct`, `temp_dod_change`, `temp_wow_change`, `pm25_dod_change`, `pm25_wow_change`, `pressure_mean_hpa`, `cloud_cover_mean_pct`, `wind_gusts_max_kmh`, `co_mean`, `so2_mean`, `dust_max`, `uv_index_max`.
 - **`city_risk_scores`** (`PK: city`): `latitude`, `longitude`, `risk_score` (`INTEGER NULL`, `CHECK 0..9`), `risk_category`, `score_status` (`OK`/`INSUFFICIENT_DATA`), `score_confidence` (`High`/`Medium`/`Low`), `data_completeness_pct`, `aqi_points`, `pm25_trend_points`, `heat_points`, `rain_points`, `humidity_points`, `contributing_factors`, `aqi_max`, `pm25_mean`, `apparent_temp_max`, `rain_sum_mm`, `score_date`, `run_date`.
 - **`city_score_history`** (`PK: observation_date, city`): `observation_date`, `run_date`, `city`, `risk_score`, `risk_category`, `score_status`, `score_confidence`, `data_completeness_pct`, the 5 point columns, `contributing_factors` (auto-migrated via `ensure_city_score_history_schema` without losing legacy rows).
 - **`weather_dashboard_latest`** & **`weather_dashboard_top_risk_cities`** (`PK: city`): All `weather_features_final` columns joined with `latitude`, `longitude`, `risk_score`, `risk_category`, `score_status`, `score_confidence`, `contributing_factors` (`weather_dashboard_top_risk_cities` selects top 5 `WHERE score_status = 'OK'`).
-- **`weather_live_readings`** (`PK: observed_at, city`, 30-day retention): `observed_at`, `weather_observed_at`, `air_quality_observed_at`, `timestamp_diff_minutes`, `is_stale_or_mismatched`, `sync_status` (`SYNCED`/`AQ_TOLERANCE_LAG`/`MISMATCHED`/`STALE`/`STALE_AND_MISMATCHED`/`MISSING_AQ`), `city`, all live weather & air-quality metrics.
+- **`weather_live_readings`** (`PK: observed_at, city`, 30-day retention): `observed_at`, `weather_observed_at`, `air_quality_observed_at`, `timestamp_diff_minutes`, `is_stale_or_mismatched`, `sync_status` (`SYNCED`/`AQ_TOLERANCE_LAG`/`MISMATCHED`/`STALE`/`STALE_AND_MISMATCHED`/`MISSING_AQ`), `invalid_values_count`, `city`, all live weather & air-quality metrics (out-of-range live readings masked to `NULL`).
 - **`pipeline_kpi_metrics`** (`PK: run_date, kpi_name`): `actual_value`, `target_value`, `unit`, `source_table`, `formula`, `kpi_status`.
 - *(Optional analytics tables)*: **`weather_7d_forecast`** (`PK: forecast_date, city`), **`city_pm25_forecasts`** (`PK: forecast_date, city`), **`city_environmental_anomalies`** (`PK: date, city, metric_name`).
 
@@ -160,7 +160,8 @@ All aggregations exclude the incomplete current `Asia/Kolkata` day (`date < ist_
 ## 11. Environmental Risk Scoring & Categories
 > **Educational Disclaimer:** This `0–9` score is an educational teaching indicator based on **US AQI** (not India's National AQI / CPCB NAQI). It is **not** medical advice or an official public health alert.
 
-- **Eligibility**: Rows with missing `aqi_max` or `data_completeness_pct < 75%` receive `score_status = 'INSUFFICIENT_DATA'`, `risk_score = NULL`, `risk_category = 'Insufficient Data'`, `score_confidence = 'Low'` (preventing missing data from appearing as low `0` risk).
+- **Eligibility**: Rows must have `data_completeness_pct >= 75%` **and all 5 risk components available** (`aqi_max`, `pm25_rising_flag`, `heat_level`, `rain_flag`, `humid_flag`). Missing components remain `NULL` (never zero-filled) and missing eligibility produces `score_status = 'INSUFFICIENT_DATA'`, `risk_score = NULL`, `risk_category = 'Insufficient Data'`, `score_confidence = 'Low'`.
+- **Legacy Migration**: `ensure_city_score_history_schema` derives accurate `risk_category` from historical `risk_score`, marks rows `LEGACY_MIGRATED`, and leaves `data_completeness_pct = NULL` with `score_confidence = 'Unknown'` instead of fabricating completeness.
 - **Point Weights (`ScoringConfig`, 0–9)**:
   - `aqi_points` (US AQI): `<=50` → `0`; `51–100` → `1`; `101–150` → `2`; `151–200` → `3`; `>200` → `4`
   - `pm25_trend_points`: `+1` if `pm25_rising_flag == 1`
@@ -172,9 +173,9 @@ All aggregations exclude the incomplete current `Asia/Kolkata` day (`date < ist_
 
 ## 12. Data Quality Methodology
 `weather_data_quality_dag` validates `weather_raw_hourly` and `air_quality_raw_hourly` before feature engineering:
-1. Checks expected `24` hourly rows per complete day per city (`completeness_pct`).
+1. Validates expected `24` hourly rows per complete day across the expected `60`-day calendar window (`1,440` hours/city; detects `missing_dates_count`, `missing_observations_count`, and `completeness_pct`).
 2. Counts missing/null values without converting nulls to zero.
-3. Detects and deduplicates `(observed_at, city)` duplicates before ingestion.
+3. Detects and preserves `(observed_at, city)` duplicate counts during both ingestion (`ingestion_duplicates_detected`) and raw validation before deduplication; also applies variable-range cleaning to live readings (`invalid_values_count`).
 4. Validates numeric readings against variable-specific `VALID_RANGES` (e.g., humidity `0–100%`, temperature `-20–60°C`, US AQI `0–1000`).
 5. Flags invalid or unexpected future timestamps (`> now(Asia/Kolkata)`).
 6. Fails `gate_downstream_pipeline` on `CRITICAL_FAIL` (empty table, completeness `< 50%`, invalid/future timestamps `> 0`, or `< 1` city covered) so corrupted data never propagates.
@@ -182,24 +183,24 @@ All aggregations exclude the incomplete current `Asia/Kolkata` day (`date < ist_
 **Imputation Policy**: No synthetic interpolation is injected into raw or daily weather/AQI values; genuine `0` (e.g., `0.0 mm` rain) is preserved distinctly from `NULL` (unavailable). Historical rolling windows are calendar-aligned with `min_periods=5` of 7 days so isolated 1–2 day outages remain computable while multi-day outages stay `NULL`.
 
 ## 13. KPI Definitions & Targets
-Computed dynamically from PostgreSQL results in `pipeline_kpi_metrics`:
+Computed dynamically from PostgreSQL results in `pipeline_kpi_metrics` (reporting `NULL` with `kpi_status = 'NO_DATA'` when required source inputs are unavailable instead of fabricating `0` or `MET`):
 | KPI | Target | Source Table | Formula |
 |---|---|---|---|
 | `api_ingestion_success_rate_pct` | `>= 99%` | `pipeline_api_metrics` | `SUM(success) / COUNT(*) * 100` |
 | `hourly_data_completeness_pct` | `>= 95%` | `data_quality_reports` | `AVG(completeness_pct)` |
 | `cities_monitored_pct` | `100%` | `city_risk_scores` | `COUNT(DISTINCT city) / 8 * 100` |
-| `live_polling_interval_minutes` | `<= 15 min` | `weather_live_readings` | Median delta between consecutive `observed_at` |
+| `live_polling_interval_minutes` | `<= 15 min` | `pipeline_api_metrics` | Median delta between consecutive successful `weather_live_dag` (`weather_live`) execution timestamps |
 | `live_timestamp_sync_health_pct` | `>= 95%` | `weather_live_readings` | `%` of cities with latest live reading neither stale nor mismatched |
-| `duplicate_database_records` | `0` | `data_quality_reports` + tables | Direct DB duplicate key checks + raw ingestion duplicates |
+| `duplicate_database_records` | `0` | `data_quality_reports` + tables | Direct DB duplicate key checks + raw & ingestion duplicate counts |
 | `daily_risk_score_coverage_cities` | `8` | `city_risk_scores` | `COUNT(*) WHERE score_status = 'OK'` |
-| `historical_data_coverage_days` | `60 days` | `weather_features_final` | `COUNT(DISTINCT date)` (90-day lookback) |
+| `historical_data_coverage_days` | `60 days` | `weather_features_final` | Minimum per-city `COUNT(DISTINCT date)` across all 8 configured cities |
 
 ## 14. Metabase Dashboard Documentation
 Dashboard: **India Environmental Intelligence Dashboard** (27 cards, timezone `Asia/Kolkata`, 5-minute auto-refresh, 4 Field Filter dashboard parameters: `City`, `Date range`, `Environmental risk category`, `AQI category`).
 
 - **8 KPI Summary Cards**: Total cities monitored, Avg city max daily AQI (US AQI), Highest environmental risk score, Highest-risk city, Average daily temperature (°C), Data completeness (%), API ingestion success rate (%), Latest live refresh (IST).
-- **12 Analytical Visualisations**: (1) Highest-risk cities bar, (2) Latest city-wise snapshot table, (3) Historical AQI trend line, (4) Risk score breakdown stacked bar, (5) Live temperature line (latest 24h), (6) Historical risk score line, (7) Live AQI monitoring line (latest 24h), (8) PM2.5 vs PM10 grouped bar, (9) Temperature vs AQI scatter, (10) City-wise rainfall bar, (11) Environmental risk category distribution donut (`Low` `#2E7D32`, `Moderate` `#F9A825`, `High` `#EF6C00`, `Severe` `#C62828`, `Insufficient Data` `#78909C`), (12) City-wise weekly pollution intensity pivot.
-- **Data Quality, Geo Map & Analytics Sections**: Data quality report table, Pipeline KPI scorecard, Live timestamp sync & freshness table, Geographical India City Risk & AQI pin map, 7-day temperature forecast line, Next-day PM2.5 ML forecast table, and MAD anomaly table.
+- **12 Analytical Visualisations**: (1) Highest-risk cities bar, (2) Latest city-wise snapshot table, (3) Historical AQI trend line, (4) Risk score breakdown stacked bar, (5) Live temperature line (latest 24h, `NOT is_stale_or_mismatched`), (6) Historical risk score line, (7) Live AQI monitoring line (latest 24h, `NOT is_stale_or_mismatched`), (8) PM2.5 vs PM10 grouped bar, (9) Temperature vs AQI scatter, (10) City-wise rainfall bar, (11) Environmental risk category distribution donut (`Low` `#2E7D32`, `Moderate` `#F9A825`, `High` `#EF6C00`, `Severe` `#C62828`, `Insufficient Data` `#78909C`), (12) City-wise weekly pollution intensity weekly SQL matrix (`week_3_ago_aqi` through `current_week_aqi`).
+- **Data Quality, Geo Map & Analytics Sections**: Data quality report table, Pipeline KPI scorecard, Live timestamp sync & freshness table, Geographical India City Risk & AQI pin map, and 3 optional forecast/anomaly cards (automatically skipped by `metabase/setup_metabase.py` if `weather_forecast_analytics_dag` has not yet populated those tables).
 - See [`metabase/cards.md`](metabase/cards.md) for every SQL query and Field Filter mapping, and [`metabase/setup_metabase.py`](metabase/setup_metabase.py) to create/update the dashboard idempotently via Metabase's API.
 
 ## 15. CSV Output Documentation
@@ -221,7 +222,7 @@ Every CSV is date-stamped (`YYYY-MM-DD`) and written atomically via `file_store.
 ## 16. Optional Advanced Analytics
 `weather_forecast_analytics_dag` runs independently at `06:30 IST` (`0 1 * * *`) so any failure never affects the mandatory pipeline:
 - **7-Day Weather Forecast**: Fetches daily forecast variables from Open-Meteo (`weather_7d_forecast`, `is_forecast=True`).
-- **Lightweight ML PM2.5 Forecast**: Pure-NumPy Ridge regression with seasonal `day_of_year` sin/cos encoding, surface pressure, cloud cover, and CO features; tunes regularization `alpha` inside the training split with a strict chronological 75%/25% train/test split (no data leakage), compared against persistence and 7-day moving average baselines (`MAE` & `RMSE` in `city_pm25_forecasts`). *Limitation: trained on 90 days per city without multi-year seasonal cycles.*
+- **Lightweight ML PM2.5 Forecast**: Pure-NumPy Ridge regression trained on consecutive calendar dates (reindexed onto full daily dates after excluding days with `< 75%` completeness so `target_next_pm25` never leaks or skips across gaps), using seasonal `day_of_year` sin/cos encoding, surface pressure, cloud cover, and CO features; tunes regularization `alpha` inside the training split with a strict chronological 75%/25% train/test split, compared against persistence and 7-day moving average baselines (`MAE` & `RMSE` in `city_pm25_forecasts`). *Limitation: trained on 90 days per city without multi-year seasonal cycles.*
 - **Anomaly Detection**: Shifted 21-day rolling Median/MAD z-score flagging (`|z| >= 2.5` with variable-specific scale floors) on `pm25_mean`, `aqi_max`, `temp_max`, and `dust_max` (`city_environmental_anomalies`).
 
 ## 17. Installation & Docker Configuration (Windows / macOS / Linux)

@@ -38,7 +38,7 @@ docker compose ps
 - **Timestamp-Aware Live Sync**: Preserves separate weather and air-quality observation timestamps with tolerance/staleness flagging (`weather_live_readings`, 30-day retention).
 - **Calendar-Aware Features & Historical Scoring**: Continuous calendar rolling PM2.5 averages, completeness %, DoD/WoW deltas, `0–9` risk scoring with `Low`/`Moderate`/`High`/`Severe`/`Insufficient Data` categories, confidence indicators, and full 60-day historical scoring (`city_score_history`).
 - **Measurable KPIs**: Actual vs. target metrics stored in `pipeline_kpi_metrics` and `data/kpis/pipeline_kpis_<date>.csv`.
-- **27-Card Metabase Dashboard**: 8 KPI summary cards, 12 core analytical visualisations, 3 DQ/KPI/sync tables, a Geographical India City Risk & AQI pin map, 3 forecast/anomaly cards, and 4 Field Filters provisioned via `weather-pipeline-simple/metabase/setup_metabase.py`.
+- **27-Card Metabase Dashboard**: 8 KPI summary cards, 12 core analytical visualisations, 3 DQ/KPI/sync tables, a Geographical India City Risk & AQI pin map, 3 optional forecast/anomaly cards (24 core cards when optional analytics tables are not yet populated), and 4 Field Filters provisioned via `weather-pipeline-simple/metabase/setup_metabase.py`.
 
 ## Attribution
 Weather and air-quality data by [Open-Meteo.com](https://open-meteo.com/), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
