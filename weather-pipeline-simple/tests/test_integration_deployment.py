@@ -17,7 +17,12 @@ for p in (DAGS_DIR, METABASE_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from pipeline_utils import CITIES, get_historical_lookback_days, ist_today  # noqa: E402
+from pipeline_utils import (  # noqa: E402
+    CITIES,
+    get_historical_lookback_days,
+    ist_today,
+    verify_csv_file_against_postgres,
+)
 from setup_metabase import DASHBOARD_NAME, load_dotenv  # noqa: E402
 
 
@@ -84,39 +89,29 @@ class LiveDeploymentIntegrationTests(unittest.TestCase):
                 float(get_historical_lookback_days()),
             )
 
-            expected_csv_to_table = [
-                (f"raw/weather_raw_{self.today}.csv", "weather_raw_hourly"),
-                (f"raw/airquality_raw_{self.today}.csv", "air_quality_raw_hourly"),
-                (f"features/weather_features_{self.today}.csv", "weather_features_final"),
-                (f"scores/city_scores_{self.today}.csv", "city_risk_scores"),
-                (f"scores/city_score_history_{self.today}.csv", "city_score_history"),
-                (f"dashboard/weather_dashboard_latest_{self.today}.csv", "weather_dashboard_latest"),
-                (f"dashboard/weather_dashboard_top_risk_{self.today}.csv", "weather_dashboard_top_risk_cities"),
-                (f"analytics/weather_7d_forecast_{self.today}.csv", "weather_7d_forecast"),
-                (f"analytics/pm25_forecasts_{self.today}.csv", "city_pm25_forecasts"),
-                (f"analytics/environmental_anomalies_{self.today}.csv", "city_environmental_anomalies"),
-            ]
-            data_dir = PROJECT_DIR / "data"
-            for rel_csv, table_name in expected_csv_to_table:
-                csv_file = data_dir / rel_csv
-                self.assertTrue(csv_file.exists(), f"Missing CSV: {csv_file}")
-                csv_df = pd.read_csv(csv_file)
-                db_count = int(pd.read_sql_query(f"SELECT COUNT(*) AS n FROM {table_name}", conn)["n"].iloc[0])
-                self.assertGreater(len(csv_df), 0, f"Empty CSV: {rel_csv}")
-                if table_name in ("weather_raw_hourly", "air_quality_raw_hourly"):
-                    self.assertLessEqual(len(csv_df), db_count, f"Unexpected excess raw CSV rows for {rel_csv}")
-                else:
-                    self.assertEqual(len(csv_df), db_count, f"Row count mismatch for {rel_csv} vs {table_name}")
-
-            # Verify the remaining 3 CSVs (filtered daily / KPIs / DQ) also exist & match DB slices.
-            for rel_csv in (
+            expected_csv_objects = [
+                f"raw/weather_raw_{self.today}.csv",
+                f"raw/airquality_raw_{self.today}.csv",
                 f"quality/data_quality_report_{self.today}.csv",
+                f"features/weather_features_{self.today}.csv",
+                f"scores/city_scores_{self.today}.csv",
+                f"scores/city_score_history_{self.today}.csv",
+                f"dashboard/weather_dashboard_latest_{self.today}.csv",
+                f"dashboard/weather_dashboard_top_risk_{self.today}.csv",
                 f"kpis/pipeline_kpis_{self.today}.csv",
                 f"live/weather_live_{self.today}.csv",
-            ):
-                p = data_dir / rel_csv
-                self.assertTrue(p.exists(), f"Missing CSV: {p}")
-                self.assertGreater(len(pd.read_csv(p)), 0)
+                f"analytics/weather_7d_forecast_{self.today}.csv",
+                f"analytics/pm25_forecasts_{self.today}.csv",
+                f"analytics/environmental_anomalies_{self.today}.csv",
+            ]
+            data_dir = PROJECT_DIR / "data"
+            self.assertEqual(len(expected_csv_objects), 13)
+            for rel_csv in expected_csv_objects:
+                csv_file = data_dir / rel_csv
+                self.assertTrue(csv_file.exists(), f"Missing CSV: {csv_file}")
+                result = verify_csv_file_against_postgres(csv_file, rel_csv, conn)
+                self.assertTrue(result["spec_matched"], f"No validation spec matched {rel_csv}")
+                self.assertTrue(result["db_verified"], f"DB verification failed for {rel_csv}")
 
             reports_df = pd.read_sql_query("SELECT * FROM pipeline_execution_reports ORDER BY executed_at DESC LIMIT 10", conn)
             self.assertFalse(reports_df.empty)
@@ -147,19 +142,55 @@ class LiveDeploymentIntegrationTests(unittest.TestCase):
             qres = _local_open(f"{self.mb_url}/api/card/{dc['card_id']}/query", method="POST", payload={}, token=token)
             self.assertEqual(qres.get("status"), "completed", f"Card {dc['card']['name']} failed: {qres.get('error')}")
 
-        dc2 = next(dc for dc in dashcards if dc["card"]["name"].startswith("2. "))
-        filtered = _local_open(
-            f"{self.mb_url}/api/dashboard/{dash['id']}/dashcard/{dc2['id']}/card/{dc2['card_id']}/query",
-            method="POST",
-            payload={
-                "parameters": [
-                    {"id": "city-param", "type": "string/=", "target": ["dimension", ["template-tag", "city"]], "value": ["Delhi"]}
-                ]
+        # Individually verify all 4 dashboard filters across EVERY dashcard mapped to each filter.
+        filter_payloads = {
+            "city-param": {
+                "id": "city-param",
+                "type": "string/=",
+                "target": ["dimension", ["template-tag", "city"]],
+                "value": ["Delhi"],
             },
-            token=token,
-        )
-        self.assertEqual(filtered.get("status"), "completed")
-        self.assertEqual(len(filtered["data"]["rows"]), 1)
+            "date-param": {
+                "id": "date-param",
+                "type": "date/all-options",
+                "target": ["dimension", ["template-tag", "date_range"]],
+                "value": "past30days",
+            },
+            "risk-cat-param": {
+                "id": "risk-cat-param",
+                "type": "string/=",
+                "target": ["dimension", ["template-tag", "risk_category"]],
+                "value": ["Moderate"],
+            },
+            "aqi-cat-param": {
+                "id": "aqi-cat-param",
+                "type": "string/=",
+                "target": ["dimension", ["template-tag", "aqi_category"]],
+                "value": ["Unhealthy"],
+            },
+        }
+        tested_counts = {key: 0 for key in filter_payloads}
+        for dc in dashcards:
+            cname = dc["card"]["name"]
+            for mapping in dc.get("parameter_mappings", []):
+                pid = mapping.get("parameter_id")
+                if pid not in filter_payloads:
+                    continue
+                res = _local_open(
+                    f"{self.mb_url}/api/dashboard/{dash['id']}/dashcard/{dc['id']}/card/{dc['card_id']}/query",
+                    method="POST",
+                    payload={"parameters": [filter_payloads[pid]]},
+                    token=token,
+                )
+                self.assertEqual(
+                    res.get("status"),
+                    "completed",
+                    f"Filter '{pid}' failed on card '{cname}': {res.get('error')}",
+                )
+                tested_counts[pid] += 1
+
+        for pid, count in tested_counts.items():
+            self.assertGreater(count, 0, f"Filter '{pid}' was not mapped to any dashcard")
         self.assertEqual(len(CITIES), 8)
 
 

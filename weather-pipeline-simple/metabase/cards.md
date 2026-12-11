@@ -194,17 +194,17 @@ WITH weekly_anchor AS (
     SELECT DATE_TRUNC('week', MAX(date))::date AS current_week
     FROM weather_features_final
 )
-SELECT f.city,
-       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '21 days' THEN f.aqi_max END)::numeric, 1) AS week_3_ago_aqi,
-       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '14 days' THEN f.aqi_max END)::numeric, 1) AS week_2_ago_aqi,
-       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '7 days' THEN f.aqi_max END)::numeric, 1) AS last_week_aqi,
-       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week THEN f.aqi_max END)::numeric, 1) AS current_week_aqi,
-       ROUND(AVG(f.aqi_max)::numeric, 1) AS overall_avg_max_us_aqi
-FROM weather_features_final AS f
-CROSS JOIN weekly_anchor AS a
+SELECT weather_features_final.city,
+       ROUND(AVG(CASE WHEN DATE_TRUNC('week', weather_features_final.date)::date = weekly_anchor.current_week - INTERVAL '21 days' THEN weather_features_final.aqi_max END)::numeric, 1) AS week_3_ago_aqi,
+       ROUND(AVG(CASE WHEN DATE_TRUNC('week', weather_features_final.date)::date = weekly_anchor.current_week - INTERVAL '14 days' THEN weather_features_final.aqi_max END)::numeric, 1) AS week_2_ago_aqi,
+       ROUND(AVG(CASE WHEN DATE_TRUNC('week', weather_features_final.date)::date = weekly_anchor.current_week - INTERVAL '7 days' THEN weather_features_final.aqi_max END)::numeric, 1) AS last_week_aqi,
+       ROUND(AVG(CASE WHEN DATE_TRUNC('week', weather_features_final.date)::date = weekly_anchor.current_week THEN weather_features_final.aqi_max END)::numeric, 1) AS current_week_aqi,
+       ROUND(AVG(weather_features_final.aqi_max)::numeric, 1) AS overall_avg_max_us_aqi
+FROM weather_features_final
+CROSS JOIN weekly_anchor
 WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]] [[AND {{aqi_category}}]]
-GROUP BY f.city
-ORDER BY overall_avg_max_us_aqi DESC NULLS LAST, f.city;
+GROUP BY weather_features_final.city
+ORDER BY overall_avg_max_us_aqi DESC NULLS LAST, weather_features_final.city;
 ```
 
 ---
@@ -277,7 +277,7 @@ ORDER BY forecast_date, city;
 ### A-2. Next-day PM2.5 ML forecast vs baseline (`table`)
 ```sql
 SELECT forecast_date, city, predicted_pm25, persistence_baseline_pm25,
-       model_name, model_mae, baseline_mae, baseline_7d_mae, beats_baseline
+       model_name, validation_mae, model_mae, baseline_mae, baseline_7d_mae, beats_baseline
 FROM city_pm25_forecasts
 WHERE forecast_date = (SELECT MAX(forecast_date) FROM city_pm25_forecasts)
 ORDER BY predicted_pm25 DESC;

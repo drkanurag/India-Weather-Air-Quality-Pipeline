@@ -94,3 +94,94 @@ jobs:
         env:
           RUN_LIVE_API_TESTS: "1"
         run: python -m unittest discover -s tests -p "test_integration_api.py" -v
+
+  docker-compose-deployment:
+    needs: [unit-tests, postgres-integration-tests]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: weather-pipeline-simple
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 for deployment & Metabase API verification
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install host test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy psycopg2-binary requests cryptography
+
+      - name: Prepare .env, permissions, and start Docker Compose stack
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from cryptography.fernet import Fernet
+          Path(".env").write_text(
+              "\n".join([
+                  "POSTGRES_USER=airflow",
+                  "POSTGRES_PASSWORD=ci_pg_password_2026",
+                  "AIRFLOW_ADMIN_PASSWORD=ci_admin_password_2026",
+                  f"AIRFLOW_FERNET_KEY={Fernet.generate_key().decode()}",
+                  "METABASE_ANALYTICS_USER=metabase_ro",
+                  "METABASE_ANALYTICS_PASSWORD=ci_ro_password_2026",
+                  "METABASE_URL=http://127.0.0.1:3000",
+                  "METABASE_EMAIL=ci-admin@weather-pipeline.local",
+                  "METABASE_PASSWORD=CiMetabasePass2026!",
+                  "PIPELINE_HISTORICAL_DAYS=90",
+                  "PIPELINE_ALERTS_ENABLED=false",
+              ]) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          mkdir -p logs data
+          sudo chown -R 50000:0 logs data && chmod -R u+rwX,g+rwX logs data
+          docker compose up --build -d
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8081/health >/dev/null && curl -sf http://127.0.0.1:3000/api/health >/dev/null; then
+              echo "Airflow & Metabase healthy at attempt ${i}"
+              break
+            fi
+            sleep 5
+          done
+          curl -sf http://127.0.0.1:8081/health
+          curl -sf http://127.0.0.1:3000/api/health
+
+      - name: Execute Airflow DAGs and provision Metabase dashboard
+        run: |
+          EXEC_DATE=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
+          for dag_id in weather_ingestion_dag weather_data_quality_dag weather_features_dag weather_scoring_dag weather_live_dag weather_forecast_analytics_dag; do
+            docker exec airflow-scheduler airflow dags test "$dag_id" "$EXEC_DATE"
+          done
+          python - <<'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+          env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines() if "=" in line and not line.startswith("#"))
+          props = json.loads(urllib.request.urlopen("http://127.0.0.1:3000/api/session/properties").read().decode())
+          tok = props.get("setup-token")
+          if tok:
+              req = urllib.request.Request(
+                  "http://127.0.0.1:3000/api/setup",
+                  data=json.dumps({
+                      "token": tok,
+                      "user": {"first_name": "CI", "last_name": "Admin", "email": env["METABASE_EMAIL"], "password": env["METABASE_PASSWORD"]},
+                      "prefs": {"site_name": "CI Weather BI", "allow_tracking": False},
+                  }).encode(),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              urllib.request.urlopen(req, timeout=30).read()
+          PY
+          python metabase/setup_metabase.py
+
+      - name: Run full Docker/Airflow/Postgres/CSV/Metabase deployment test suite
+        env:
+          RUN_DEPLOYMENT_TESTS: "1"
+        run: python -m unittest discover -s tests -p "test_integration_deployment.py" -v
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose down -v
