@@ -11,7 +11,7 @@ import httpx
 
 from .cache import TTLCache
 from .config import get_settings
-from .db import IST, get_existing_tables, query_all, query_one, table_exists
+from .db import IST, diagnose_database_error, get_existing_tables, query_all, query_one, table_exists
 
 LOGGER = logging.getLogger(__name__)
 
@@ -127,6 +127,24 @@ def create_app() -> FastAPI:
     settings = get_settings()
     cache = TTLCache(ttl_seconds=settings.cache_ttl_seconds)
 
+    summary = settings.sanitized_summary()
+    if not summary["password_configured"]:
+        LOGGER.warning(
+            "Backend starting with empty read-only DB password (host=%s port=%s db=%s user=%s)",
+            summary["host"],
+            summary["port"],
+            summary["database"],
+            summary["user"],
+        )
+    else:
+        LOGGER.info(
+            "Backend configured for read-only PostgreSQL (host=%s port=%s db=%s user=%s)",
+            summary["host"],
+            summary["port"],
+            summary["database"],
+            summary["user"],
+        )
+
     app = FastAPI(
         title=settings.app_title,
         version=settings.app_version,
@@ -241,7 +259,23 @@ def create_app() -> FastAPI:
         try:
             query_one("SELECT 1 AS ok")
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Database connectivity check failed: {exc}") from exc
+            diag = diagnose_database_error(exc, settings)
+            LOGGER.error(
+                "Health check DB failure code=%s detail=%s",
+                diag["error_code"],
+                diag["detail"],
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unhealthy",
+                    "database_connected": False,
+                    "error_code": diag["error_code"],
+                    "detail": diag["detail"],
+                    "config_summary": settings.sanitized_summary(),
+                    "checked_at_ist": datetime.now(IST).isoformat(),
+                },
+            )
 
         present, missing_required, freshness = _probe_table_freshness()
         data_ready = len(missing_required) == 0 and int(freshness.get("cities_count") or 0) > 0
@@ -267,12 +301,14 @@ def create_app() -> FastAPI:
         try:
             query_one("SELECT 1 AS ok")
         except Exception as exc:
+            diag = diagnose_database_error(exc, settings)
             return JSONResponse(
                 status_code=503,
                 content={
                     "ready": False,
                     "database_connected": False,
-                    "detail": f"Database connectivity check failed: {exc}",
+                    "error_code": diag["error_code"],
+                    "detail": diag["detail"],
                     "missing_tables": list(REQUIRED_ANALYTICAL_TABLES),
                     "empty_tables": [],
                     "row_counts": {},

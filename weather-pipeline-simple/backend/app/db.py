@@ -85,3 +85,44 @@ def get_existing_tables(table_names):
         params,
     )
     return {r["table_name"] for r in rows}
+
+
+def diagnose_database_error(exc: Exception, settings=None) -> dict:
+    """Return sanitised, structured DB error classification without leaking credentials."""
+    settings = settings or get_settings()
+    raw = str(exc)
+    lowered = raw.lower()
+    redacted = settings.redact_secret(raw)
+
+    if not settings.ro_password and not settings.database_url:
+        return {
+            "error_code": "MISSING_READONLY_PASSWORD",
+            "detail": (
+                f"Read-only Postgres password is empty for user '{settings.ro_user}'. "
+                "Ensure METABASE_ANALYTICS_PASSWORD is set in .env and passed to the backend container."
+            ),
+        }
+    if "password authentication failed" in lowered or "fe_sendauth" in lowered or "no password supplied" in lowered:
+        return {
+            "error_code": "AUTH_FAILED",
+            "detail": f"PostgreSQL authentication failed for read-only role '{settings.ro_user}'. Check METABASE_ANALYTICS_PASSWORD.",
+        }
+    if "does not exist" in lowered and "database" in lowered:
+        return {
+            "error_code": "DATABASE_NOT_FOUND",
+            "detail": f"PostgreSQL database '{settings.pg_db}' does not exist on {settings.pg_host}:{settings.pg_port}.",
+        }
+    if "permission denied" in lowered:
+        return {
+            "error_code": "PERMISSION_DENIED",
+            "detail": f"Read-only role '{settings.ro_user}' lacks required SELECT privileges in '{settings.pg_db}'.",
+        }
+    if any(tok in lowered for tok in ("could not translate host name", "connection refused", "timeout", "name or service not known", "could not connect")):
+        return {
+            "error_code": "DB_UNREACHABLE",
+            "detail": f"Cannot reach PostgreSQL at {settings.pg_host}:{settings.pg_port} ({redacted}).",
+        }
+    return {
+        "error_code": "DB_CONNECTIVITY_ERROR",
+        "detail": f"Database connectivity check failed: {redacted}",
+    }

@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -9,6 +10,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.config import Settings  # noqa: E402
 from app.main import REQUIRED_ANALYTICAL_TABLES, create_app  # noqa: E402
 
 
@@ -96,12 +98,87 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(rp_ok["missing_tables"], [])
             self.assertEqual(rp_ok["empty_tables"], [])
 
-        # 3. Genuine Postgres outage -> BOTH /health and /readiness return HTTP 503
-        with patch("app.main.query_one", side_effect=RuntimeError("connection refused")):
-            self.assertEqual(self.client.get("/api/v1/health").status_code, 503)
-            down_ready = self.client.get("/api/v1/readiness")
-            self.assertEqual(down_ready.status_code, 503)
-            self.assertFalse(down_ready.json()["database_connected"])
+        # 3. Genuine Postgres outage -> BOTH /health and /readiness return sanitised HTTP 503 without leaking secrets
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "METABASE_ANALYTICS_USER": "metabase_ro",
+                    "METABASE_ANALYTICS_PASSWORD": "SuperSecretPassword_123!",
+                },
+                clear=False,
+            ),
+        ):
+            from app.config import get_settings
+
+            get_settings.cache_clear()
+            try:
+                app_with_secret = create_app()
+                client_with_secret = TestClient(app_with_secret)
+                err_msg = "connection to server at 'postgres' failed: postgresql://metabase_ro:SuperSecretPassword_123!@postgres:5432/weather_pipeline_db connection refused"
+                with patch("app.main.query_one", side_effect=RuntimeError(err_msg)):
+                    down_health = client_with_secret.get("/api/v1/health")
+                    self.assertEqual(down_health.status_code, 503)
+                    hp_err = down_health.json()
+                    self.assertEqual(hp_err["status"], "unhealthy")
+                    self.assertFalse(hp_err["database_connected"])
+                    self.assertEqual(hp_err["error_code"], "DB_UNREACHABLE")
+                    self.assertNotIn("SuperSecretPassword_123!", down_health.text)
+
+                    down_ready = client_with_secret.get("/api/v1/readiness")
+                    self.assertEqual(down_ready.status_code, 503)
+                    self.assertFalse(down_ready.json()["database_connected"])
+                    self.assertNotIn("SuperSecretPassword_123!", down_ready.text)
+            finally:
+                get_settings.cache_clear()
+
+    def test_environment_variable_mappings_and_fallbacks(self):
+        # Primary canonical names (matching Compose + .env.example)
+        with patch.dict(
+            os.environ,
+            {
+                "METABASE_ANALYTICS_USER": "canon_ro",
+                "METABASE_ANALYTICS_PASSWORD": "canon_secret_pw",
+                "BACKEND_CORS_ORIGINS": "http://127.0.0.1:3001, http://localhost:3001",
+                "POSTGRES_READONLY_USER": "legacy_ro",
+                "POSTGRES_READONLY_PASSWORD": "legacy_pw",
+                "CORS_ORIGINS": "http://legacy:3000",
+            },
+            clear=False,
+        ):
+            s = Settings()
+            self.assertEqual(s.ro_user, "canon_ro")
+            self.assertEqual(s.ro_password, "canon_secret_pw")
+            self.assertEqual(s.cors_origins, ["http://127.0.0.1:3001", "http://localhost:3001"])
+
+        # Fallback compatibility when legacy POSTGRES_READONLY_* / CORS_ORIGINS are supplied
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("METABASE_ANALYTICS_USER", "METABASE_ANALYTICS_PASSWORD", "BACKEND_CORS_ORIGINS")
+        }
+        clean_env.update(
+            {
+                "POSTGRES_READONLY_USER": "ro_fallback",
+                "POSTGRES_READONLY_PASSWORD": "fallback_secret_pw",
+                "CORS_ORIGINS": "http://127.0.0.1:3001",
+            }
+        )
+        with patch.dict(os.environ, clean_env, clear=True):
+            s2 = Settings()
+            self.assertEqual(s2.ro_user, "ro_fallback")
+            self.assertEqual(s2.ro_password, "fallback_secret_pw")
+            self.assertEqual(s2.cors_origins, ["http://127.0.0.1:3001"])
+
+    def test_docker_compose_and_config_env_vars_are_standardised(self):
+        compose_path = BACKEND_DIR.parent / "docker-compose.yml"
+        compose_text = compose_path.read_text(encoding="utf-8")
+        self.assertIn("METABASE_ANALYTICS_USER:", compose_text)
+        self.assertIn("METABASE_ANALYTICS_PASSWORD:", compose_text)
+        self.assertIn("BACKEND_CORS_ORIGINS:", compose_text)
+        self.assertNotIn("POSTGRES_READONLY_USER:", compose_text)
+        self.assertNotIn("POSTGRES_READONLY_PASSWORD:", compose_text)
+        self.assertNotIn("\n      CORS_ORIGINS:", compose_text)
 
     def test_fresh_database_endpoints_gracefully_return_empty_200_and_do_not_cache_unready(self):
         with (

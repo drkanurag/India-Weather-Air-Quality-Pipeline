@@ -162,6 +162,7 @@ jobs:
                   "METABASE_URL=http://127.0.0.1:3000",
                   "METABASE_EMAIL=ci-admin@weather-pipeline.local",
                   "METABASE_PASSWORD=CiMetabasePass2026!",
+                  "BACKEND_CORS_ORIGINS=http://127.0.0.1:3001,http://localhost:3001",
                   "PIPELINE_HISTORICAL_DAYS=90",
                   "PIPELINE_ALERTS_ENABLED=false",
               ]) + "\n",
