@@ -1207,7 +1207,7 @@ class BrowserVerificationTests(unittest.TestCase):
         handlers = {}
         page = MagicMock()
         page.on.side_effect = lambda event, handler: handlers.__setitem__(event, handler)
-        results = {"errors": []}
+        results = {"errors": [], "metabase_asset_csp_events": []}
         browser_verification._track_browser_errors(page, "Metabase", results)
         message = MagicMock(
             type="error",
@@ -1224,6 +1224,67 @@ class BrowserVerificationTests(unittest.TestCase):
         self.assertEqual(
             results["errors"],
             ["Metabase console.error at http://metabase.local/app.js:12:4: blocked inline event handler"],
+        )
+
+    def test_metabase_asset_csp_events_are_retained_for_validation(self):
+        handlers = {}
+        page = MagicMock()
+        page.on.side_effect = lambda event, handler: handlers.__setitem__(event, handler)
+        results = {"errors": []}
+        browser_verification._track_browser_errors(page, "Metabase", results)
+        message = MagicMock(
+            type="error",
+            location={"url": "http://metabase.local/dashboard/2", "lineNumber": 0, "columnNumber": 0},
+            text=(
+                "Executing inline event handler violates the following Content Security Policy "
+                "directive 'script-src 'self''. The action has been blocked."
+            ),
+        )
+
+        handlers["console"](message)
+
+        self.assertEqual(results["errors"], [])
+        self.assertEqual(len(results["metabase_asset_csp_events"]), 1)
+
+    def test_expected_metabase_csp_fallbacks_require_successful_assets(self):
+        source = "http://metabase.local/app/dist/"
+        event_text = (
+            "Executing inline event handler violates the following Content Security Policy directive "
+            "'script-src 'self''. The action has been blocked."
+        )
+        events = [
+            f"Metabase console.error at http://metabase.local/dashboard/2:0:0: {event_text}"
+            for _ in range(browser_verification.METABASE_ASSET_CSP_EVENT_COUNT)
+        ]
+        inline_handlers = [
+            {
+                "tag": "SCRIPT",
+                "attribute": "onerror",
+                "value": browser_verification.METABASE_ASSET_ERROR_HANDLER,
+                "src": f"{source}bundle-{index}.js",
+            }
+            for index in range(browser_verification.METABASE_ASSET_CSP_EVENT_COUNT)
+        ]
+        asset_statuses = {handler["src"]: 200 for handler in inline_handlers}
+
+        self.assertTrue(
+            browser_verification._is_metabase_asset_fallback_csp_event(
+                events, inline_handlers, asset_statuses, "http://metabase.local"
+            )
+        )
+
+        inline_handlers[0]["value"] = "unexpected-handler"
+        self.assertFalse(
+            browser_verification._is_metabase_asset_fallback_csp_event(
+                events, inline_handlers, asset_statuses, "http://metabase.local"
+            )
+        )
+        inline_handlers[0]["value"] = browser_verification.METABASE_ASSET_ERROR_HANDLER
+        asset_statuses[inline_handlers[0]["src"]] = 503
+        self.assertFalse(
+            browser_verification._is_metabase_asset_fallback_csp_event(
+                events, inline_handlers, asset_statuses, "http://metabase.local"
+            )
         )
 
     def _query_record(

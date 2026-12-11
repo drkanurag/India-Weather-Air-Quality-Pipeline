@@ -36,6 +36,11 @@ METABASE_REFRESH_INTERVAL_SECONDS = 300
 METABASE_REFRESH_TOLERANCE_SECONDS = 15
 METABASE_INITIAL_QUERY_TIMEOUT_SECONDS = 120
 METABASE_REFRESH_COMPLETION_GRACE_SECONDS = 60
+METABASE_ASSET_ERROR_HANDLER = "Metabase.AssetErrorLoad(this)"
+METABASE_ASSET_CSP_EVENT_COUNT = 5
+METABASE_ASSET_CSP_BLOCK_MESSAGE = (
+    "Executing inline event handler violates the following Content Security Policy directive 'script-src"
+)
 METABASE_DASHCARD_QUERY_RE = re.compile(
     r"/api/dashboard/([^/]+)/dashcard/([^/]+)/card/([^/]+)/query$"
 )
@@ -54,6 +59,7 @@ REQUIRED_CHECKS = (
     "airflow_home_rendered",
     "airflow_master_grid_rendered",
     "metabase_dashboard_rendered",
+    "metabase_assets_loaded",
     "metabase_city_filter_applied",
     "metabase_refresh_configured",
     "metabase_initial_queries_completed",
@@ -288,6 +294,44 @@ def browser_verification_exit_code(results: dict) -> int:
     return 1 if validate_browser_results(results) else 0
 
 
+def _is_metabase_asset_fallback_csp_event(
+    events: list[str],
+    inline_handlers: list[dict],
+    asset_statuses: dict[str, int],
+    mb_url: str,
+) -> bool:
+    if (
+        len(events) != METABASE_ASSET_CSP_EVENT_COUNT
+        or len(inline_handlers) != METABASE_ASSET_CSP_EVENT_COUNT
+    ):
+        return False
+
+    # Metabase v0.50.32 emits these CSP-blocked fallbacks even when its bundles load successfully.
+    metabase_host = urllib.parse.urlparse(mb_url).netloc
+    script_urls = set()
+    for handler in inline_handlers:
+        source = urllib.parse.urlparse(handler.get("src", ""))
+        if (
+            handler.get("tag") != "SCRIPT"
+            or handler.get("attribute") != "onerror"
+            or handler.get("value") != METABASE_ASSET_ERROR_HANDLER
+            or source.netloc != metabase_host
+            or not source.path.startswith("/app/dist/")
+        ):
+            return False
+        script_urls.add(handler["src"])
+
+    return (
+        len(script_urls) == METABASE_ASSET_CSP_EVENT_COUNT
+        and all(200 <= asset_statuses.get(url, 0) < 300 for url in script_urls)
+        and all(
+            METABASE_ASSET_CSP_BLOCK_MESSAGE in event
+            and "action has been blocked." in event
+            for event in events
+        )
+    )
+
+
 def _track_browser_errors(page, label: str, results: dict) -> None:
     page.on("pageerror", lambda exc: results["errors"].append(f"{label} pageerror: {exc}"))
 
@@ -299,7 +343,15 @@ def _track_browser_errors(page, label: str, results: dict) -> None:
         if source:
             source += f":{location.get('lineNumber', 0)}:{location.get('columnNumber', 0)}"
         suffix = f" at {source}" if source else ""
-        results["errors"].append(f"{label} console.error{suffix}: {message.text}")
+        error = f"{label} console.error{suffix}: {message.text}"
+        if (
+            label == "Metabase"
+            and METABASE_ASSET_CSP_BLOCK_MESSAGE in message.text
+            and "action has been blocked." in message.text
+        ):
+            results.setdefault("metabase_asset_csp_events", []).append(error)
+        else:
+            results["errors"].append(error)
 
     page.on("console", on_console_message)
     page.on(
@@ -353,6 +405,7 @@ def _run_with_playwright(
         "engine": "playwright",
         "screenshots": [],
         "errors": [],
+        "security_events": [],
         "checks": {},
         "metabase_auto_refresh_wait_seconds": 0,
     }
@@ -494,6 +547,7 @@ def _run_with_playwright(
                 results["errors"].append("Metabase authentication or the required dashboard is unavailable")
                 for check_name in (
                     "metabase_dashboard_rendered",
+                    "metabase_assets_loaded",
                     "metabase_city_filter_applied",
                     "metabase_refresh_configured",
                     "metabase_initial_queries_completed",
@@ -507,6 +561,36 @@ def _run_with_playwright(
                 mbctx.add_cookies([{"name": "metabase.SESSION", "value": mb_token, "url": mb_url}])
                 mbpage = mbctx.new_page()
                 _track_browser_errors(mbpage, "Metabase", results)
+                metabase_script_statuses: dict[str, int] = {}
+                metabase_script_failures: set[str] = set()
+
+                def on_metabase_script_response(response):
+                    request_url = urllib.parse.urlparse(response.url)
+                    if (
+                        response.request.resource_type == "script"
+                        and request_url.netloc == urllib.parse.urlparse(mb_url).netloc
+                        and request_url.path.startswith("/app/dist/")
+                    ):
+                        metabase_script_statuses[response.url] = response.status
+                        if not 200 <= response.status < 300:
+                            results["errors"].append(
+                                f"Metabase static script returned HTTP {response.status}: {response.url}"
+                            )
+
+                def on_metabase_script_failure(request):
+                    request_url = urllib.parse.urlparse(request.url)
+                    if (
+                        request.resource_type == "script"
+                        and request_url.netloc == urllib.parse.urlparse(mb_url).netloc
+                        and request_url.path.startswith("/app/dist/")
+                    ):
+                        metabase_script_failures.add(request.url)
+                        results["errors"].append(
+                            f"Metabase static script request failed: {request.url} ({request.failure})"
+                        )
+
+                mbpage.on("response", on_metabase_script_response)
+                mbpage.on("requestfailed", on_metabase_script_failure)
                 dashcards = [
                     item
                     for item in (dashboard_detail or {}).get("dashcards", [])
@@ -528,6 +612,7 @@ def _run_with_playwright(
                 if not expected_dashcard_ids or not city_dashcard_ids:
                     for check_name in (
                         "metabase_dashboard_rendered",
+                        "metabase_assets_loaded",
                         "metabase_city_filter_applied",
                         "metabase_refresh_configured",
                         "metabase_initial_queries_completed",
@@ -653,6 +738,27 @@ def _run_with_playwright(
                 refresh_reference_monotonic = None
                 refresh_reference_utc = None
                 mbpage.goto(dash_url, wait_until="networkidle", timeout=60000)
+                inline_handlers = mbpage.locator("*").evaluate_all(
+                    """elements => elements.flatMap(element =>
+                        Array.from(element.attributes)
+                            .filter(attribute => /^on/i.test(attribute.name))
+                            .map(attribute => ({
+                                tag: element.tagName,
+                                attribute: attribute.name,
+                                value: attribute.value,
+                                src: element.src || ""
+                            }))
+                    )"""
+                )
+                results["checks"]["metabase_assets_loaded"] = (
+                    bool(metabase_script_statuses)
+                    and not metabase_script_failures
+                    and all(200 <= status < 300 for status in metabase_script_statuses.values())
+                )
+                if not results["checks"]["metabase_assets_loaded"]:
+                    results["errors"].append(
+                        "Metabase application script assets did not all load successfully"
+                    )
 
                 initial_baseline_monotonic = None
                 initial_deadline = time.monotonic() + METABASE_INITIAL_QUERY_TIMEOUT_SECONDS
@@ -799,6 +905,17 @@ def _run_with_playwright(
                     results["errors"].append(
                         "Metabase dashboard navigated or reloaded while observing automatic refresh"
                     )
+                csp_events = results.pop("metabase_asset_csp_events", [])
+                if csp_events:
+                    if _is_metabase_asset_fallback_csp_event(
+                        csp_events,
+                        inline_handlers,
+                        metabase_script_statuses,
+                        mb_url,
+                    ):
+                        results["security_events"].extend(csp_events)
+                    else:
+                        results["errors"].extend(csp_events)
                 mb_after_refresh = OUT_DIR / "metabase_dashboard_after_auto_refresh.png"
                 mbpage.screenshot(path=str(mb_after_refresh), full_page=False)
                 results["screenshots"].append(str(mb_after_refresh))
@@ -860,6 +977,7 @@ def _run_with_chrome_cdp(
         "engine": "chrome_cdp",
         "screenshots": [],
         "errors": [],
+        "security_events": [],
         "checks": {name: False for name in REQUIRED_CHECKS},
     }
     ws = None
