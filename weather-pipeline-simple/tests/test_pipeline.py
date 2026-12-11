@@ -1203,6 +1203,29 @@ class DagRunValidationTests(unittest.TestCase):
 
 
 class BrowserVerificationTests(unittest.TestCase):
+    def test_browser_console_errors_include_source_location(self):
+        handlers = {}
+        page = MagicMock()
+        page.on.side_effect = lambda event, handler: handlers.__setitem__(event, handler)
+        results = {"errors": []}
+        browser_verification._track_browser_errors(page, "Metabase", results)
+        message = MagicMock(
+            type="error",
+            location={
+                "url": "http://metabase.local/app.js",
+                "lineNumber": 12,
+                "columnNumber": 4,
+            },
+            text="blocked inline event handler",
+        )
+
+        handlers["console"](message)
+
+        self.assertEqual(
+            results["errors"],
+            ["Metabase console.error at http://metabase.local/app.js:12:4: blocked inline event handler"],
+        )
+
     def _query_record(
         self,
         dashcard_id,

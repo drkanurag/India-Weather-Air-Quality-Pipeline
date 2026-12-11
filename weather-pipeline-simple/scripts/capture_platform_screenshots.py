@@ -290,12 +290,18 @@ def browser_verification_exit_code(results: dict) -> int:
 
 def _track_browser_errors(page, label: str, results: dict) -> None:
     page.on("pageerror", lambda exc: results["errors"].append(f"{label} pageerror: {exc}"))
-    page.on(
-        "console",
-        lambda msg: results["errors"].append(f"{label} console.error: {msg.text}")
-        if msg.type == "error"
-        else None,
-    )
+
+    def on_console_message(message):
+        if message.type != "error":
+            return
+        location = message.location
+        source = location.get("url")
+        if source:
+            source += f":{location.get('lineNumber', 0)}:{location.get('columnNumber', 0)}"
+        suffix = f" at {source}" if source else ""
+        results["errors"].append(f"{label} console.error{suffix}: {message.text}")
+
+    page.on("console", on_console_message)
     page.on(
         "response",
         lambda response: results["errors"].append(
