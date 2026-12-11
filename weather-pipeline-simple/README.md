@@ -244,11 +244,12 @@ python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().
 ```
 Update `.env` with strong values for `POSTGRES_PASSWORD`, `AIRFLOW_ADMIN_PASSWORD`, `METABASE_ANALYTICS_PASSWORD`, and paste the generated `AIRFLOW_FERNET_KEY`.
 
-**Linux / Codespaces directory permissions (UID 50000 for Airflow):**
+**Linux / Codespaces directory permissions (UID 50000 for Airflow + runner/user read access):**
 ```bash
-mkdir -p logs data
-sudo chown -R 50000:0 logs data
-chmod -R u+rwX,g+rwX logs data
+mkdir -p logs data data/raw data/quality data/features data/scores data/dashboard data/live data/kpis data/analytics
+sudo chown -R "50000:$(id -g)" logs data
+sudo chmod -R ug+rwX,o+rX logs data
+sudo find logs data -type d -exec chmod g+s {} +
 ```
 
 ### 2. Verify Metabase Tag & Start Stack

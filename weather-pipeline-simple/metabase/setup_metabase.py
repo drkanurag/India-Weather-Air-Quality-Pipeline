@@ -978,11 +978,16 @@ def main():
         print(f"Note: could not set report-timezone via API ({exc}); set Asia/Kolkata in Admin -> Settings.")
 
     db_id = ensure_database(base_url, token, pg_user, pg_password)
+    optional_tables = {"weather_7d_forecast", "city_pm25_forecasts", "city_environmental_anomalies"}
     field_ids = None
     available_tables = set()
     for attempt in range(5):
         try:
             field_ids, available_tables = lookup_metadata_index(base_url, token, db_id)
+            if not optional_tables.issubset(available_tables) and attempt < 2:
+                time.sleep(3)
+                api_request(base_url, "POST", f"/api/database/{db_id}/sync_schema", token=token)
+                continue
             break
         except RuntimeError:
             if attempt == 4:
