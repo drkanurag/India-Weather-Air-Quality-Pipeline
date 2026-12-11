@@ -1178,6 +1178,14 @@ class DagRunValidationTests(unittest.TestCase):
         )
         self.assertTrue(any("has state 'failed'" in item for item in failures))
 
+    def test_skipped_task_fails(self):
+        skipped_tasks = [dict(task) for task in self.task_instances]
+        skipped_tasks[0]["state"] = "skipped"
+        failures = validate_dag_run(
+            self.dag_id, self.run_id, self.dag_run, self.expected_task_ids, skipped_tasks
+        )
+        self.assertTrue(any("has state 'skipped'" in item for item in failures))
+
     def test_null_task_state_fails(self):
         null_tasks = [dict(task) for task in self.task_instances]
         null_tasks[0]["state"] = None
@@ -1195,6 +1203,144 @@ class DagRunValidationTests(unittest.TestCase):
 
 
 class BrowserVerificationTests(unittest.TestCase):
+    def _query_record(
+        self,
+        dashcard_id,
+        started,
+        completed,
+        phase,
+        *,
+        response_valid=True,
+        city_delhi=True,
+    ):
+        return {
+            "dashcard_id": dashcard_id,
+            "phase": phase,
+            "request_started_monotonic": started,
+            "response_completed_monotonic": completed,
+            "response_valid": response_valid,
+            "city_delhi": city_delhi,
+        }
+
+    def _refresh_evidence(self, *, refresh_started=1301, response_valid=True, city_delhi=True):
+        records = [
+            self._query_record("1", 1001, 1002, "initial", city_delhi=True),
+            self._query_record("2", 1001, 1002, "initial", city_delhi=False),
+            self._query_record(
+                "1",
+                refresh_started,
+                refresh_started + 1,
+                "refresh",
+                response_valid=response_valid,
+                city_delhi=city_delhi,
+            ),
+            self._query_record(
+                "2",
+                refresh_started + 1,
+                refresh_started + 2,
+                "refresh",
+                response_valid=response_valid,
+                city_delhi=False,
+            ),
+        ]
+        return browser_verification.evaluate_metabase_refresh(
+            records,
+            {"1", "2"},
+            {"1"},
+            "http://metabase.local/dashboard/5?city=Delhi#refresh=300",
+            1000,
+            1005,
+            navigation_changed=False,
+        )
+
+    def test_initial_and_genuine_timed_refresh_query_cycles_pass(self):
+        checks = self._refresh_evidence()
+        self.assertTrue(checks["metabase_initial_queries_completed"])
+        self.assertTrue(checks["metabase_auto_refresh_verified"])
+        self.assertTrue(checks["metabase_refresh_timing_valid"])
+        self.assertTrue(checks["metabase_filter_preserved_after_refresh"])
+
+    def test_delayed_initial_queries_are_not_counted_as_refresh(self):
+        records = [
+            self._query_record("1", 1001, 1310, "initial", city_delhi=True),
+            self._query_record("2", 1001, 1310, "initial", city_delhi=False),
+        ]
+        checks = browser_verification.evaluate_metabase_refresh(
+            records,
+            {"1", "2"},
+            {"1"},
+            "http://metabase.local/dashboard/5?city=Delhi#refresh=300",
+            1000,
+            1311,
+            navigation_changed=False,
+        )
+        self.assertTrue(checks["metabase_initial_queries_completed"])
+        self.assertFalse(checks["metabase_auto_refresh_verified"])
+        self.assertFalse(checks["metabase_refresh_timing_valid"])
+
+    def test_delayed_initial_baseline_does_not_shorten_refresh_interval(self):
+        records = [
+            self._query_record("1", 1001, 1298, "initial", city_delhi=True),
+            self._query_record("2", 1001, 1300, "initial", city_delhi=False),
+            self._query_record("1", 1305, 1306, "refresh", city_delhi=True),
+            self._query_record("2", 1306, 1307, "refresh", city_delhi=False),
+        ]
+        checks = browser_verification.evaluate_metabase_refresh(
+            records,
+            {"1", "2"},
+            {"1"},
+            "http://metabase.local/dashboard/5?city=Delhi#refresh=300",
+            1302,
+            1302,
+            navigation_changed=False,
+        )
+        self.assertTrue(checks["metabase_initial_queries_completed"])
+        self.assertFalse(checks["metabase_auto_refresh_verified"])
+        self.assertFalse(checks["metabase_refresh_timing_valid"])
+
+    def test_refresh_outside_timing_window_fails(self):
+        checks = self._refresh_evidence(refresh_started=1320)
+        self.assertFalse(checks["metabase_auto_refresh_verified"])
+        self.assertFalse(checks["metabase_refresh_timing_valid"])
+
+    def test_failed_metabase_query_response_fails_refresh(self):
+        checks = self._refresh_evidence(response_valid=False)
+        self.assertFalse(checks["metabase_auto_refresh_verified"])
+        self.assertFalse(checks["metabase_refresh_timing_valid"])
+        self.assertFalse(checks["metabase_filter_preserved_after_refresh"])
+
+    def test_refresh_requires_filter_on_all_city_mapped_cards(self):
+        checks = self._refresh_evidence(city_delhi=False)
+        self.assertTrue(checks["metabase_auto_refresh_verified"])
+        self.assertFalse(checks["metabase_filter_preserved_after_refresh"])
+
+    def test_manual_navigation_cannot_count_as_auto_refresh(self):
+        records = [
+            self._query_record("1", 1001, 1002, "initial", city_delhi=True),
+            self._query_record("2", 1001, 1002, "initial", city_delhi=False),
+            self._query_record("1", 1301, 1302, "refresh", city_delhi=True),
+            self._query_record("2", 1302, 1303, "refresh", city_delhi=False),
+        ]
+        checks = browser_verification.evaluate_metabase_refresh(
+            records,
+            {"1", "2"},
+            {"1"},
+            "http://metabase.local/dashboard/5?city=Delhi#refresh=300",
+            1000,
+            1005,
+            navigation_changed=True,
+        )
+        self.assertFalse(checks["metabase_auto_refresh_verified"])
+        self.assertFalse(checks["metabase_refresh_timing_valid"])
+
+    def test_query_response_requires_completed_status_and_valid_rows(self):
+        valid = {"status": "completed", "data": {"rows": [[1]], "cols": [{"name": "count"}]}}
+        failed = {"status": "failed", "error": "query failed"}
+        malformed = {"status": "completed", "data": {"rows": [[1, 2]], "cols": [{"name": "count"}]}}
+        self.assertEqual(browser_verification._valid_metabase_query_payload(valid), (True, 1, 1))
+        self.assertEqual(browser_verification._valid_metabase_query_payload(failed), (False, None, None))
+        self.assertEqual(browser_verification._valid_metabase_query_payload(malformed), (False, None, None))
+
     def test_browser_verification_requires_every_check_and_fresh_screenshot(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             artifact_dir = Path(tmpdir) / "run"
@@ -1215,8 +1361,18 @@ class BrowserVerificationTests(unittest.TestCase):
 
                 failing_results = dict(passing_results)
                 failing_results["checks"] = dict(passing_results["checks"])
-                failing_results["checks"]["metabase_auto_refresh_verified"] = False
-                self.assertEqual(browser_verification.browser_verification_exit_code(failing_results), 1)
+                for check_name in (
+                    "metabase_initial_queries_completed",
+                    "metabase_auto_refresh_verified",
+                    "metabase_refresh_timing_valid",
+                    "metabase_filter_preserved_after_refresh",
+                ):
+                    failing_results["checks"][check_name] = False
+                    self.assertEqual(
+                        browser_verification.browser_verification_exit_code(failing_results),
+                        1,
+                    )
+                    failing_results["checks"][check_name] = True
 
                 empty_screenshot = artifact_dir / browser_verification.REQUIRED_SCREENSHOTS[0]
                 empty_screenshot.write_bytes(b"")

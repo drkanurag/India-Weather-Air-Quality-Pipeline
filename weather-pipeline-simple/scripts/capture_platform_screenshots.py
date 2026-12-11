@@ -15,6 +15,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -24,12 +25,20 @@ import time
 import uuid
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 RUN_ID = os.environ.get("GITHUB_RUN_ID")
 RUN_ATTEMPT = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
 RUN_DIRECTORY = f"{RUN_ID}-{RUN_ATTEMPT}" if RUN_ID else f"local-{uuid.uuid4().hex}"
+METABASE_REFRESH_INTERVAL_SECONDS = 300
+METABASE_REFRESH_TOLERANCE_SECONDS = 15
+METABASE_INITIAL_QUERY_TIMEOUT_SECONDS = 120
+METABASE_REFRESH_COMPLETION_GRACE_SECONDS = 60
+METABASE_DASHCARD_QUERY_RE = re.compile(
+    r"/api/dashboard/([^/]+)/dashcard/([^/]+)/card/([^/]+)/query$"
+)
 OUT_DIR = Path(
     os.environ.get(
         "PLATFORM_ARTIFACT_DIR",
@@ -47,7 +56,9 @@ REQUIRED_CHECKS = (
     "metabase_dashboard_rendered",
     "metabase_city_filter_applied",
     "metabase_refresh_configured",
+    "metabase_initial_queries_completed",
     "metabase_auto_refresh_verified",
+    "metabase_refresh_timing_valid",
     "metabase_filter_preserved_after_refresh",
 )
 REQUIRED_SCREENSHOTS = (
@@ -79,8 +90,8 @@ def _load_dotenv(env_path: Path) -> None:
         os.environ.setdefault(k.strip(), v.strip())
 
 
-def _http_json(url: str) -> dict:
-    req = urllib.request.Request(url)
+def _http_json(url: str, headers: dict | None = None) -> dict:
+    req = urllib.request.Request(url, headers=headers or {})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -105,6 +116,153 @@ def _get_metabase_session(mb_url: str, email: str, password: str) -> tuple[str |
         None,
     )
     return token, int(dashboard["id"]) if dashboard else None
+
+
+def _get_metabase_dashboard_detail(mb_url: str, token: str, dashboard_id: int) -> dict:
+    detail = _http_json(
+        f"{mb_url}/api/dashboard/{dashboard_id}",
+        headers={"X-Metabase-Session": token},
+    )
+    if not isinstance(detail, dict) or not isinstance(detail.get("dashcards"), list):
+        raise ValueError(f"Metabase dashboard {dashboard_id} returned an invalid detail response")
+    return detail
+
+
+def _dashboard_query_identifiers(url: str) -> tuple[str | None, str | None, str | None]:
+    path = urllib.parse.urlparse(url).path
+    match = METABASE_DASHCARD_QUERY_RE.search(path)
+    return (match.group(1), match.group(2), match.group(3)) if match else (None, None, None)
+
+
+def _valid_metabase_query_payload(payload: object) -> tuple[bool, int | None, int | None]:
+    if not isinstance(payload, dict) or payload.get("status") != "completed":
+        return False, None, None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return False, None, None
+    rows = data.get("rows")
+    columns = data.get("cols")
+    if not isinstance(rows, list) or not isinstance(columns, list):
+        return False, None, None
+    if any(not isinstance(row, list) or len(row) != len(columns) for row in rows):
+        return False, None, None
+    return True, len(rows), len(columns)
+
+
+def evaluate_metabase_refresh(
+    query_records: list[dict],
+    expected_dashcard_ids: set[str],
+    city_dashcard_ids: set[str],
+    current_url: str,
+    refresh_reference_monotonic: float | None,
+    initial_baseline_monotonic: float | None,
+    navigation_changed: bool,
+) -> dict[str, bool]:
+    lower_bound = (
+        refresh_reference_monotonic
+        + METABASE_REFRESH_INTERVAL_SECONDS
+        - METABASE_REFRESH_TOLERANCE_SECONDS
+        if refresh_reference_monotonic is not None
+        else None
+    )
+    upper_bound = (
+        refresh_reference_monotonic
+        + METABASE_REFRESH_INTERVAL_SECONDS
+        + METABASE_REFRESH_TOLERANCE_SECONDS
+        if refresh_reference_monotonic is not None
+        else None
+    )
+    initial_records = [record for record in query_records if record.get("phase") == "initial"]
+    initial_successes = {
+        record.get("dashcard_id")
+        for record in initial_records
+        if record.get("response_valid") is True
+    }
+    initial_queries_completed = (
+        bool(expected_dashcard_ids)
+        and expected_dashcard_ids.issubset(initial_successes)
+        and all(
+            record.get("response_completed_monotonic") is not None
+            for record in initial_records
+        )
+        and not any(
+            record.get("response_valid") is False
+            for record in initial_records
+            if record.get("dashcard_id") in expected_dashcard_ids
+        )
+    )
+
+    refresh_records = [
+        record
+        for record in query_records
+        if record.get("phase") == "refresh"
+        and record.get("dashcard_id") in expected_dashcard_ids
+        and lower_bound is not None
+        and upper_bound is not None
+        and isinstance(record.get("request_started_monotonic"), (int, float))
+        and lower_bound <= record["request_started_monotonic"] <= upper_bound
+    ]
+    refresh_successes = {
+        record.get("dashcard_id")
+        for record in refresh_records
+        if record.get("response_valid") is True
+    }
+    refresh_queries_completed = (
+        bool(expected_dashcard_ids)
+        and expected_dashcard_ids.issubset(refresh_successes)
+        and all(
+            record.get("response_completed_monotonic") is not None
+            for record in refresh_records
+        )
+        and not any(record.get("response_valid") is False for record in refresh_records)
+    )
+
+    timing_valid = False
+    baseline_before_refresh_window = (
+        initial_baseline_monotonic is not None
+        and lower_bound is not None
+        and initial_baseline_monotonic < lower_bound
+    )
+    if lower_bound is not None and upper_bound is not None and refresh_records:
+        request_times = [record["request_started_monotonic"] for record in refresh_records]
+        timing_valid = (
+            baseline_before_refresh_window
+            and refresh_queries_completed
+            and expected_dashcard_ids.issubset(refresh_successes)
+            and all(lower_bound <= started <= upper_bound for started in request_times)
+            and max(request_times) - min(request_times) <= METABASE_REFRESH_TOLERANCE_SECONDS
+            and not navigation_changed
+        )
+
+    parsed_query = urllib.parse.parse_qs(urllib.parse.urlparse(current_url).query)
+    delhi_filter_in_url = any(
+        value.strip().lower() == "delhi"
+        for value in parsed_query.get("city", [])
+    )
+    city_refresh_successes = {
+        record.get("dashcard_id")
+        for record in refresh_records
+        if record.get("response_valid") is True and record.get("city_delhi") is True
+    }
+    filter_preserved = (
+        bool(city_dashcard_ids)
+        and delhi_filter_in_url
+        and city_dashcard_ids.issubset(city_refresh_successes)
+    )
+
+    return {
+        "metabase_initial_queries_completed": initial_queries_completed,
+        "metabase_auto_refresh_verified": (
+            initial_queries_completed
+            and initial_baseline_monotonic is not None
+            and baseline_before_refresh_window
+            and refresh_queries_completed
+            and timing_valid
+            and not navigation_changed
+        ),
+        "metabase_refresh_timing_valid": timing_valid,
+        "metabase_filter_preserved_after_refresh": filter_preserved,
+    }
 
 
 def validate_browser_results(results: dict) -> list[str]:
@@ -172,10 +330,6 @@ def _has_delhi_parameter(post_data: str | None, url: str) -> bool:
     return any(value.strip().lower() == "delhi" for value in query.get("city", []))
 
 
-def _is_success_status(status: int | None) -> bool:
-    return status is not None and 200 <= status < 300
-
-
 def _run_with_playwright(
     frontend_url: str,
     airflow_url: str,
@@ -184,6 +338,7 @@ def _run_with_playwright(
     airflow_pass: str,
     mb_token: str | None,
     dash_id: int | None,
+    dashboard_detail: dict | None,
 ) -> dict:
     from playwright.sync_api import sync_playwright
 
@@ -329,13 +484,15 @@ def _run_with_playwright(
             results["screenshots"].append(str(af_master))
 
             # 4. Metabase dashboard, active filter, and genuine five-minute auto-refresh
-            if not mb_token or not dash_id:
+            if not mb_token or not dash_id or dashboard_detail is None:
                 results["errors"].append("Metabase authentication or the required dashboard is unavailable")
                 for check_name in (
                     "metabase_dashboard_rendered",
                     "metabase_city_filter_applied",
                     "metabase_refresh_configured",
+                    "metabase_initial_queries_completed",
                     "metabase_auto_refresh_verified",
+                    "metabase_refresh_timing_valid",
                     "metabase_filter_preserved_after_refresh",
                 ):
                     results["checks"][check_name] = False
@@ -344,92 +501,298 @@ def _run_with_playwright(
                 mbctx.add_cookies([{"name": "metabase.SESSION", "value": mb_token, "url": mb_url}])
                 mbpage = mbctx.new_page()
                 _track_browser_errors(mbpage, "Metabase", results)
+                dashcards = [
+                    item
+                    for item in (dashboard_detail or {}).get("dashcards", [])
+                    if item.get("id") is not None and item.get("card_id") is not None
+                ]
+                expected_cards = {
+                    str(item["id"]): str(item["card_id"])
+                    for item in dashcards
+                }
+                expected_dashcard_ids = set(expected_cards)
+                city_dashcard_ids = {
+                    str(item["id"])
+                    for item in dashcards
+                    if any(
+                        mapping.get("parameter_id") == "city-param"
+                        for mapping in item.get("parameter_mappings", [])
+                    )
+                }
+                if not expected_dashcard_ids or not city_dashcard_ids:
+                    for check_name in (
+                        "metabase_dashboard_rendered",
+                        "metabase_city_filter_applied",
+                        "metabase_refresh_configured",
+                        "metabase_initial_queries_completed",
+                        "metabase_auto_refresh_verified",
+                        "metabase_refresh_timing_valid",
+                        "metabase_filter_preserved_after_refresh",
+                    ):
+                        results["checks"][check_name] = False
+                    raise ValueError(
+                        "Metabase dashboard detail has no query cards or no City-filtered cards"
+                    )
+
                 dashboard_queries: list[dict] = []
-                pending_by_url: dict[str, list[dict]] = {}
+                pending_by_request: dict[object, dict] = {}
+                request_phase = {"value": "initial"}
+                query_activity = {"last": time.monotonic()}
+                main_frame_navigations: list[float] = []
+                dashboard_document_requests: list[float] = []
 
                 def on_query_request(request):
-                    if "/api/dashboard/" not in request.url or "/dashcard/" not in request.url or "/query" not in request.url:
+                    request_dashboard_id, dashcard_id, card_id = _dashboard_query_identifiers(request.url)
+                    if (
+                        request_dashboard_id != str(dash_id)
+                        or dashcard_id not in expected_cards
+                        or expected_cards[dashcard_id] != card_id
+                    ):
                         return
+                    started = time.monotonic()
+                    request_sequence = len(dashboard_queries) + 1
                     record = {
+                        "query_event_id": request_sequence,
+                        "query_identifier": f"{request_dashboard_id}/{dashcard_id}/{card_id}",
+                        "dashcard_id": dashcard_id,
+                        "card_id": card_id,
+                        "phase": request_phase["value"],
                         "url": request.url,
                         "city_delhi": _has_delhi_parameter(request.post_data, request.url),
-                        "status": None,
+                        "request_started_monotonic": started,
+                        "request_started_at_utc": datetime.now(timezone.utc).isoformat(),
+                        "response_completed_monotonic": None,
+                        "response_completed_at_utc": None,
+                        "http_status": None,
+                        "metabase_status": None,
+                        "metabase_query_id": None,
+                        "response_valid": None,
+                        "row_count": None,
+                        "column_count": None,
                     }
                     dashboard_queries.append(record)
-                    pending_by_url.setdefault(request.url, []).append(record)
+                    pending_by_request[request] = record
+                    query_activity["last"] = started
 
                 def on_query_response(response):
-                    pending = pending_by_url.get(response.url, [])
-                    record = next((item for item in pending if item["status"] is None), None)
+                    record = pending_by_request.pop(response.request, None)
                     if record is None:
                         return
-                    record["status"] = response.status
+                    completed = time.monotonic()
+                    record["http_status"] = response.status
+                    record["response_completed_monotonic"] = completed
+                    record["response_completed_at_utc"] = datetime.now(timezone.utc).isoformat()
+                    query_activity["last"] = completed
+                    try:
+                        payload = response.json()
+                    except Exception as exc:
+                        payload = None
+                        record["response_error"] = f"{type(exc).__name__}: {exc}"
+                    record["metabase_status"] = (
+                        payload.get("status") if isinstance(payload, dict) else None
+                    )
+                    record["metabase_query_id"] = (
+                        payload.get("id") or payload.get("query_id")
+                        if isinstance(payload, dict)
+                        else None
+                    )
+                    response_valid, row_count, column_count = _valid_metabase_query_payload(payload)
+                    record["response_valid"] = response.status < 400 and response_valid
+                    record["row_count"] = row_count
+                    record["column_count"] = column_count
                     if response.status >= 400:
                         results["errors"].append(
                             f"Metabase card query returned HTTP {response.status}: {response.url}"
                         )
+                    elif not response_valid:
+                        results["errors"].append(
+                            f"Metabase card query did not return completed, valid result data: "
+                            f"{record['query_identifier']}"
+                        )
 
                 def on_query_failure(request):
-                    if request.url in pending_by_url:
+                    record = pending_by_request.pop(request, None)
+                    if record is not None:
+                        completed = time.monotonic()
+                        record["response_completed_monotonic"] = completed
+                        record["response_completed_at_utc"] = datetime.now(timezone.utc).isoformat()
+                        record["response_valid"] = False
+                        record["response_error"] = str(request.failure)
+                        query_activity["last"] = completed
                         results["errors"].append(
                             f"Metabase card query request failed: {request.url} ({request.failure})"
                         )
 
+                def on_main_frame_navigation(frame):
+                    if frame == mbpage.main_frame:
+                        main_frame_navigations.append(time.monotonic())
+
+                def on_dashboard_document_request(request):
+                    request_url = urllib.parse.urlparse(request.url)
+                    if (
+                        request.resource_type == "document"
+                        and request_url.netloc == urllib.parse.urlparse(mb_url).netloc
+                        and request_url.path.startswith("/dashboard/")
+                    ):
+                        dashboard_document_requests.append(time.monotonic())
+
                 mbpage.on("request", on_query_request)
                 mbpage.on("response", on_query_response)
                 mbpage.on("requestfailed", on_query_failure)
+                mbpage.on("framenavigated", on_main_frame_navigation)
+                mbpage.on("request", on_dashboard_document_request)
                 dash_url = f"{mb_url}/dashboard/{dash_id}?city=Delhi#refresh=300"
+                navigation_started_monotonic = time.monotonic()
+                navigation_started_utc = datetime.now(timezone.utc).isoformat()
+                refresh_reference_monotonic = None
+                refresh_reference_utc = None
                 mbpage.goto(dash_url, wait_until="networkidle", timeout=60000)
-                mbpage.wait_for_timeout(1000)
+
+                initial_baseline_monotonic = None
+                initial_deadline = time.monotonic() + METABASE_INITIAL_QUERY_TIMEOUT_SECONDS
+                while time.monotonic() < initial_deadline:
+                    initial_records = [
+                        record for record in dashboard_queries if record["phase"] == "initial"
+                    ]
+                    initial_successes = {
+                        record["dashcard_id"]
+                        for record in initial_records
+                        if record["response_valid"] is True
+                    }
+                    initial_failure = any(
+                        record["response_valid"] is False
+                        for record in initial_records
+                        if record["dashcard_id"] in expected_dashcard_ids
+                    )
+                    if initial_failure:
+                        break
+                    if (
+                        expected_dashcard_ids.issubset(initial_successes)
+                        and not any(record["phase"] == "initial" for record in pending_by_request.values())
+                        and time.monotonic() - query_activity["last"] >= 2
+                    ):
+                        initial_baseline_monotonic = time.monotonic()
+                        request_phase["value"] = "refresh"
+                        refresh_reference_monotonic = initial_baseline_monotonic
+                        refresh_reference_utc = datetime.now(timezone.utc).isoformat()
+                        break
+                    mbpage.wait_for_timeout(250)
+
                 mb_shot = OUT_DIR / "metabase_dashboard_overview.png"
                 mbpage.screenshot(path=str(mb_shot), full_page=False)
                 results["screenshots"].append(str(mb_shot))
 
                 current_url = mbpage.url
                 body_text = mbpage.locator("body").inner_text()
-                results["checks"]["metabase_refresh_configured"] = "refresh=300" in current_url
-                results["checks"]["metabase_dashboard_rendered"] = (
-                    ("India Environmental Intelligence Dashboard" in body_text or "Highest-risk cities" in body_text)
-                    and any(_is_success_status(item["status"]) for item in dashboard_queries)
+                results["checks"]["metabase_refresh_configured"] = (
+                    urllib.parse.urlparse(current_url).fragment == "refresh=300"
+                )
+                initial_city_successes = {
+                    record["dashcard_id"]
+                    for record in dashboard_queries
+                    if record["phase"] == "initial"
+                    and record["response_valid"] is True
+                    and record["city_delhi"] is True
+                }
+                current_query = urllib.parse.parse_qs(urllib.parse.urlparse(current_url).query)
+                city_filter_in_url = any(
+                    value.strip().lower() == "delhi"
+                    for value in current_query.get("city", [])
                 )
                 results["checks"]["metabase_city_filter_applied"] = (
-                    "city=Delhi" in current_url
-                    and any(
-                        item["city_delhi"] and _is_success_status(item["status"])
-                        for item in dashboard_queries
+                    city_filter_in_url
+                    and city_dashcard_ids.issubset(initial_city_successes)
+                )
+                initial_query_check = evaluate_metabase_refresh(
+                    dashboard_queries,
+                    expected_dashcard_ids,
+                    city_dashcard_ids,
+                    current_url,
+                    refresh_reference_monotonic,
+                    initial_baseline_monotonic,
+                    navigation_changed=False,
+                )
+                results["checks"]["metabase_initial_queries_completed"] = initial_query_check[
+                    "metabase_initial_queries_completed"
+                ]
+                results["checks"]["metabase_dashboard_rendered"] = (
+                    ("India Environmental Intelligence Dashboard" in body_text or "Highest-risk cities" in body_text)
+                    and results["checks"]["metabase_initial_queries_completed"]
+                )
+
+                navigation_baseline = len(main_frame_navigations)
+                document_baseline = len(dashboard_document_requests)
+                refresh_completion_deadline = (
+                    refresh_reference_monotonic
+                    + METABASE_REFRESH_INTERVAL_SECONDS
+                    + METABASE_REFRESH_TOLERANCE_SECONDS
+                    + METABASE_REFRESH_COMPLETION_GRACE_SECONDS
+                    if refresh_reference_monotonic is not None
+                    else time.monotonic()
+                )
+                while initial_baseline_monotonic is not None and time.monotonic() < refresh_completion_deadline:
+                    navigation_changed = (
+                        len(main_frame_navigations) != navigation_baseline
+                        or len(dashboard_document_requests) != document_baseline
                     )
-                )
-
-                initial_query_count = len(dashboard_queries)
-                initial_navigation_count = 0
-
-                def on_navigation(frame):
-                    nonlocal initial_navigation_count
-                    if frame == mbpage.main_frame:
-                        initial_navigation_count += 1
-
-                mbpage.on("framenavigated", on_navigation)
-                stable_navigation_count = initial_navigation_count
-                refresh_started = time.monotonic()
-                refresh_deadline = refresh_started + 330
-                while time.monotonic() < refresh_deadline and not any(
-                    _is_success_status(item["status"])
-                    for item in dashboard_queries[initial_query_count:]
-                ):
-                    mbpage.wait_for_timeout(5000)
-                results["metabase_auto_refresh_wait_seconds"] = round(time.monotonic() - refresh_started, 1)
-                refreshed_queries = dashboard_queries[initial_query_count:]
-                results["checks"]["metabase_auto_refresh_verified"] = (
-                    any(_is_success_status(item["status"]) for item in refreshed_queries)
-                    and initial_navigation_count == stable_navigation_count
-                )
-                results["checks"]["metabase_filter_preserved_after_refresh"] = (
-                    "city=Delhi" in mbpage.url
-                    and any(
-                        item["city_delhi"] and _is_success_status(item["status"])
-                        for item in refreshed_queries
+                    refresh_check = evaluate_metabase_refresh(
+                        dashboard_queries,
+                        expected_dashcard_ids,
+                        city_dashcard_ids,
+                        mbpage.url,
+                        refresh_reference_monotonic,
+                        initial_baseline_monotonic,
+                        navigation_changed,
                     )
+                    if refresh_check["metabase_auto_refresh_verified"]:
+                        if time.monotonic() - query_activity["last"] >= 2:
+                            break
+                    mbpage.wait_for_timeout(250)
+
+                navigation_changed = (
+                    len(main_frame_navigations) != navigation_baseline
+                    or len(dashboard_document_requests) != document_baseline
                 )
+                refresh_check = evaluate_metabase_refresh(
+                    dashboard_queries,
+                    expected_dashcard_ids,
+                    city_dashcard_ids,
+                    mbpage.url,
+                    refresh_reference_monotonic,
+                    initial_baseline_monotonic,
+                    navigation_changed,
+                )
+                results["checks"].update(refresh_check)
+                results["checks"]["metabase_city_filter_applied"] = (
+                    results["checks"]["metabase_city_filter_applied"]
+                    and refresh_check["metabase_filter_preserved_after_refresh"]
+                )
+                results["metabase_auto_refresh_wait_seconds"] = round(
+                    time.monotonic() - refresh_reference_monotonic, 1
+                )
+                results["metabase_refresh_reference"] = {
+                    "kind": "initial_query_baseline",
+                    "timestamp_utc": refresh_reference_utc,
+                    "monotonic_seconds": refresh_reference_monotonic,
+                    "dashboard_navigation_started_at_utc": navigation_started_utc,
+                    "dashboard_navigation_started_monotonic": navigation_started_monotonic,
+                    "interval_seconds": METABASE_REFRESH_INTERVAL_SECONDS,
+                    "tolerance_seconds": METABASE_REFRESH_TOLERANCE_SECONDS,
+                    "initial_baseline_monotonic": initial_baseline_monotonic,
+                }
+                results["metabase_query_events"] = dashboard_queries
+                if not results["checks"]["metabase_initial_queries_completed"]:
+                    results["errors"].append(
+                        "Initial Metabase queries did not complete successfully for every dashboard card"
+                    )
+                if not results["checks"]["metabase_refresh_timing_valid"]:
+                    results["errors"].append(
+                        "Metabase card refresh did not start within the configured five-minute timing window"
+                    )
+                if navigation_changed:
+                    results["errors"].append(
+                        "Metabase dashboard navigated or reloaded while observing automatic refresh"
+                    )
                 mb_after_refresh = OUT_DIR / "metabase_dashboard_after_auto_refresh.png"
                 mbpage.screenshot(path=str(mb_after_refresh), full_page=False)
                 results["screenshots"].append(str(mb_after_refresh))
@@ -639,9 +1002,13 @@ def main() -> int:
         return 1
 
     auth_error = None
+    mb_dashboard_detail = None
     if mb_email and mb_pass:
         try:
             mb_token, dash_id = _get_metabase_session(mb_url, mb_email, mb_pass)
+            if dash_id is None or mb_token is None:
+                raise ValueError("The required Metabase dashboard was not found")
+            mb_dashboard_detail = _get_metabase_dashboard_detail(mb_url, mb_token, dash_id)
         except Exception as exc:
             mb_token, dash_id = None, None
             auth_error = f"Metabase authentication failed: {type(exc).__name__}: {exc}"
@@ -650,7 +1017,14 @@ def main() -> int:
         auth_error = "Metabase credentials were not configured"
     try:
         res = _run_with_playwright(
-            frontend_url, airflow_url, mb_url, backend_url, airflow_pass, mb_token, dash_id
+            frontend_url,
+            airflow_url,
+            mb_url,
+            backend_url,
+            airflow_pass,
+            mb_token,
+            dash_id,
+            mb_dashboard_detail,
         )
     except ImportError:
         try:

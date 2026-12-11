@@ -274,19 +274,7 @@ jobs:
           verify_airflow_dag_run() {
             local dag_id="$1"
             local run_id="$2"
-            dag_run_json=$(docker exec postgres psql -U airflow -d airflow \
-              -v dag_id="$dag_id" -v run_id="$run_id" -tAc "
-                SELECT COALESCE(
-                  (SELECT json_build_object(
-                    'dag_id', dag_id, 'run_id', run_id, 'state', state,
-                    'start_date', start_date, 'end_date', end_date
-                  )::text
-                  FROM dag_run
-                  WHERE dag_id = :'dag_id' AND run_id = :'run_id'
-                  LIMIT 1),
-                  'null'
-                );
-              ")
+            dag_run_json=$(python scripts/airflow_db.py dag-run --dag-id "$dag_id" --run-id "$run_id")
             expected_task_ids_json=$(docker exec -e DAG_ID="$dag_id" airflow-scheduler python -c '
           import json, logging, os
           logging.disable(logging.CRITICAL)
@@ -300,19 +288,7 @@ jobs:
               raise SystemExit("DAG " + dag_id + " not found in DagBag")
           print(json.dumps(sorted(task.task_id for task in dag.tasks)))
           ')
-            task_instances_json=$(docker exec postgres psql -U airflow -d airflow \
-              -v dag_id="$dag_id" -v run_id="$run_id" -tAc "
-                SELECT COALESCE(
-                  json_agg(json_build_object(
-                    'dag_id', dag_id, 'run_id', run_id, 'task_id', task_id,
-                    'state', state, 'try_number', try_number,
-                    'start_date', start_date, 'end_date', end_date
-                  ) ORDER BY task_id, map_index)::text,
-                  '[]'
-                )
-                FROM task_instance
-                WHERE dag_id = :'dag_id' AND run_id = :'run_id';
-              ")
+            task_instances_json=$(python scripts/airflow_db.py task-instances --dag-id "$dag_id" --run-id "$run_id")
             {
               printf '%s\n' "$dag_run_json"
               printf '%s\n' "$expected_task_ids_json"
@@ -325,13 +301,8 @@ jobs:
             local execution_date="$2"
             local run_ids_json
             local run_id
-            run_ids_json=$(docker exec postgres psql -U airflow -d airflow \
-              -v dag_id="$dag_id" -v execution_date="$execution_date" -tAc "
-                SELECT COALESCE(json_agg(run_id)::text, '[]')
-                FROM dag_run
-                WHERE dag_id = :'dag_id'
-                  AND execution_date = :'execution_date'::timestamptz;
-              ")
+            run_ids_json=$(python scripts/airflow_db.py runs-by-execution-date \
+              --dag-id "$dag_id" --execution-date "$execution_date")
             run_id=$(printf '%s' "$run_ids_json" | python -c '
           import json, sys
           run_ids = json.load(sys.stdin)
@@ -352,8 +323,13 @@ jobs:
 
           MASTER_STARTED=0
           for i in $(seq 1 60); do
-            MASTER_STATE=$(docker exec postgres psql -U airflow -d airflow \
-              -v run_id="$MASTER_RUN_ID" -tAc "SELECT COALESCE((SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = :'run_id'), '');" | tr -d '[:space:]')
+            MASTER_STATE_JSON=$(python scripts/airflow_db.py dag-run-state \
+              --dag-id weather_master_pipeline_dag --run-id "$MASTER_RUN_ID")
+            MASTER_STATE=$(printf '%s' "$MASTER_STATE_JSON" | python -c '
+          import json, sys
+          state = json.load(sys.stdin)
+          print(state if state is not None else "")
+          ')
             if [ "$MASTER_STATE" = "running" ] || [ "$MASTER_STATE" = "success" ]; then
               MASTER_STARTED=1
               break
@@ -365,17 +341,15 @@ jobs:
           done
           if [ "$MASTER_STARTED" -ne 1 ]; then
             echo "Master DAG run ${MASTER_RUN_ID} did not start"
-            docker exec postgres psql -U airflow -d airflow -v run_id="$MASTER_RUN_ID" \
-              -c "SELECT dag_id, run_id, state, start_date, end_date FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' ORDER BY start_date DESC LIMIT 5;"
+            python scripts/airflow_db.py master-diagnostics --run-id "$MASTER_RUN_ID" |
+              python -m json.tool
             exit 1
           fi
 
           diagnose_master_run() {
             echo "Master DAG run ${MASTER_RUN_ID} diagnostics:"
-            docker exec postgres psql -U airflow -d airflow -v run_id="$MASTER_RUN_ID" \
-              -c "SELECT task_id, state, try_number, start_date, end_date FROM task_instance WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = :'run_id' ORDER BY start_date NULLS LAST, task_id;"
-            docker exec postgres psql -U airflow -d airflow -v run_prefix="${MASTER_RUN_ID}__" \
-              -c "SELECT dag_id, run_id, state, start_date, end_date FROM dag_run WHERE left(run_id, length(:'run_prefix')) = :'run_prefix' ORDER BY start_date NULLS LAST;"
+            python scripts/airflow_db.py master-diagnostics --run-id "$MASTER_RUN_ID" |
+              python -m json.tool
             docker compose logs --tail=150 airflow-scheduler 2>&1 |
               sed -E 's/(password=)[^ @&]+/\1[REDACTED]/Ig; s/(ci_pg_password_2026|ci_admin_password_2026|ci_ro_password_2026|CiMetabasePass2026!)/[REDACTED]/g'
           }
@@ -384,8 +358,17 @@ jobs:
             timeout_seconds="$1"
             deadline=$((SECONDS + timeout_seconds))
             while (( SECONDS < deadline )); do
-              state=$(docker exec postgres psql -U airflow -d airflow -v run_id="$MASTER_RUN_ID" \
-                -tAc "SELECT COALESCE((SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = :'run_id'), '');" | tr -d '[:space:]')
+              if ! state_json=$(python scripts/airflow_db.py dag-run-state \
+                --dag-id weather_master_pipeline_dag --run-id "$MASTER_RUN_ID"); then
+                echo "Could not query state for master DAG run ${MASTER_RUN_ID}"
+                diagnose_master_run || true
+                return 1
+              fi
+              state=$(printf '%s' "$state_json" | python -c '
+          import json, sys
+          value = json.load(sys.stdin)
+          print(value if value is not None else "")
+          ')
               case "$state" in
                 success)
                   echo "Master DAG run ${MASTER_RUN_ID} completed successfully"
@@ -482,8 +465,9 @@ jobs:
         run: |
           PIPELINE_IDLE=0
           for i in $(seq 1 30); do
-            ACTIVE=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT COUNT(*) FROM dag_run WHERE state IN ('queued', 'running');" 2>/dev/null || echo "0")
-            if [ "${ACTIVE:-0}" = "0" ]; then
+            ACTIVE_RUNS_JSON=$(python scripts/airflow_db.py active-runs)
+            ACTIVE=$(printf '%s' "$ACTIVE_RUNS_JSON" | python -c 'import json,sys; print(len(json.load(sys.stdin)))')
+            if [ "$ACTIVE" = "0" ]; then
               PIPELINE_IDLE=1
               break
             fi
@@ -492,8 +476,7 @@ jobs:
           done
           if [ "$PIPELINE_IDLE" -ne 1 ]; then
             echo "Airflow still has active DAG runs after the 90-second drain window"
-            docker exec postgres psql -U airflow -d airflow \
-              -c "SELECT dag_id, run_id, state, start_date FROM dag_run WHERE state IN ('queued', 'running') ORDER BY start_date;"
+            printf '%s\n' "$ACTIVE_RUNS_JSON" | python -m json.tool
             exit 1
           fi
           python -m unittest discover -s tests -p "test_integration_deployment.py" -v

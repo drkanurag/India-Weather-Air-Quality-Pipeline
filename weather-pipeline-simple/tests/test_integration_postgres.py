@@ -1,19 +1,36 @@
 """PostgreSQL 15 integration & legacy migration tests (set TEST_POSTGRES_DSN to enable)."""
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta
+import json
+from io import StringIO
 import os
 from pathlib import Path
 import sys
 import unittest
+import uuid
+from unittest.mock import patch
 
 import pandas as pd
 import psycopg2
+from psycopg2 import sql
 from sqlalchemy import create_engine
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 DAGS_DIR = PROJECT_DIR / "dags"
-if str(DAGS_DIR) not in sys.path:
-    sys.path.insert(0, str(DAGS_DIR))
+SCRIPTS_DIR = PROJECT_DIR / "scripts"
+for path_dir in (DAGS_DIR, SCRIPTS_DIR):
+    if str(path_dir) not in sys.path:
+        sys.path.insert(0, str(path_dir))
 
+import airflow_db  # noqa: E402
+from airflow_db import (  # noqa: E402
+    get_active_runs,
+    get_dag_run,
+    get_dag_run_state,
+    get_master_diagnostics,
+    get_run_ids_for_execution_date,
+    get_task_instances,
+)
 from pipeline_utils import (  # noqa: E402
     CITIES,
     FEATURE_COLUMNS,
@@ -31,6 +48,195 @@ from pipeline_utils import (  # noqa: E402
     run_sql_statements,
     upsert_table,
 )
+
+
+@unittest.skipUnless(
+    bool(os.environ.get("TEST_POSTGRES_DSN")),
+    "Set TEST_POSTGRES_DSN to run PostgreSQL metadata-query integration tests.",
+)
+class AirflowMetadataQueryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dsn = os.environ["TEST_POSTGRES_DSN"]
+        cls.schema = f"airflow_query_test_{uuid.uuid4().hex}"
+        cls.failure_schema = f"airflow_query_failure_{uuid.uuid4().hex}"
+        cls.admin_connection = psycopg2.connect(cls.dsn)
+        with cls.admin_connection.cursor() as cursor:
+            cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(cls.schema)))
+            cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(cls.failure_schema)))
+        cls.admin_connection.commit()
+        cls.connection = psycopg2.connect(
+            cls.dsn,
+            options=f"-c search_path={cls.schema}",
+        )
+        with cls.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                CREATE TABLE dag_run (
+                    dag_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    state TEXT,
+                    start_date TIMESTAMPTZ,
+                    end_date TIMESTAMPTZ,
+                    execution_date TIMESTAMPTZ,
+                    PRIMARY KEY (dag_id, run_id)
+                );
+                CREATE TABLE task_instance (
+                    dag_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    state TEXT,
+                    try_number INTEGER,
+                    start_date TIMESTAMPTZ,
+                    end_date TIMESTAMPTZ,
+                    map_index INTEGER NOT NULL DEFAULT -1
+                );
+                """
+            )
+            cls.parent_run_id = "ci__parent' OR TRUE --"
+            cls.child_dag_id = "weather_ingestion_dag"
+            cls.child_run_id = f"{cls.parent_run_id}__{cls.child_dag_id}"
+            cursor.execute(
+                """
+                INSERT INTO dag_run
+                    (dag_id, run_id, state, start_date, end_date, execution_date)
+                VALUES
+                    (%s, %s, 'success', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z',
+                     '2026-01-01T00:00:00Z'),
+                    (%s, %s, 'success', '2026-01-01T00:01:00Z', '2026-01-01T00:02:00Z',
+                     '2026-01-01T00:00:00Z'),
+                    (%s, %s, 'running', '2026-01-01T00:00:00Z', NULL,
+                     '2026-01-01T00:00:00Z')
+                """,
+                (
+                    "weather_master_pipeline_dag",
+                    cls.parent_run_id,
+                    cls.child_dag_id,
+                    cls.child_run_id,
+                    "other_dag",
+                    "other-run",
+                ),
+            )
+            cursor.execute(
+                """
+                INSERT INTO task_instance
+                    (dag_id, run_id, task_id, state, try_number, start_date, end_date)
+                VALUES
+                    ('weather_master_pipeline_dag', %s, 'trigger_ingestion', 'success', 1,
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z'),
+                    (%s, %s, 'fetch_weather', 'success', 1,
+                     '2026-01-01T00:01:00Z', '2026-01-01T00:02:00Z'),
+                    ('weather_master_pipeline_dag', 'unrelated-run', 'trigger_ingestion',
+                     'failed', 1, '2026-01-01T00:00:00Z', NULL)
+                """,
+                (cls.parent_run_id, cls.child_dag_id, cls.child_run_id),
+            )
+        cls.connection.commit()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.connection.close()
+        with cls.admin_connection.cursor() as cursor:
+            cursor.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(cls.schema))
+            )
+            cursor.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(cls.failure_schema))
+            )
+        cls.admin_connection.commit()
+        cls.admin_connection.close()
+
+    def tearDown(self):
+        self.connection.rollback()
+
+    def test_parameterized_queries_return_exact_parent_child_and_task_rows(self):
+        parent = get_dag_run(
+            self.connection,
+            "weather_master_pipeline_dag",
+            self.parent_run_id,
+        )
+        self.assertEqual(parent["run_id"], self.parent_run_id)
+        self.assertEqual(parent["dag_id"], "weather_master_pipeline_dag")
+        query_dsn = psycopg2.extensions.make_dsn(
+            self.dsn,
+            options=f"-c search_path={self.schema}",
+        )
+        stdout = StringIO()
+        with patch.dict(os.environ, {"AIRFLOW_METADATA_DSN": query_dsn}):
+            with redirect_stdout(stdout):
+                result = airflow_db.main(
+                    [
+                        "dag-run",
+                        "--dag-id",
+                        "weather_master_pipeline_dag",
+                        "--run-id",
+                        self.parent_run_id,
+                    ]
+                )
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["run_id"], self.parent_run_id)
+        self.assertIsNone(
+            get_dag_run(self.connection, "weather_master_pipeline_dag", "missing-run")
+        )
+        self.assertIsNone(
+            get_dag_run(self.connection, self.child_dag_id, self.parent_run_id)
+        )
+        self.assertEqual(
+            get_dag_run_state(self.connection, "weather_master_pipeline_dag", "missing-run"),
+            None,
+        )
+        self.assertEqual(
+            get_dag_run_state(
+                self.connection,
+                "weather_master_pipeline_dag",
+                self.parent_run_id,
+            ),
+            "success",
+        )
+
+        child = get_dag_run(self.connection, self.child_dag_id, self.child_run_id)
+        self.assertEqual(child["run_id"], self.child_run_id)
+        self.assertEqual(
+            get_run_ids_for_execution_date(
+                self.connection,
+                "weather_master_pipeline_dag",
+                "2026-01-01T00:00:00Z",
+            ),
+            [self.parent_run_id],
+        )
+        tasks = get_task_instances(self.connection, self.child_dag_id, self.child_run_id)
+        self.assertEqual([task["task_id"] for task in tasks], ["fetch_weather"])
+
+        diagnostics = get_master_diagnostics(self.connection, self.parent_run_id)
+        self.assertEqual(
+            [run["run_id"] for run in diagnostics["child_runs"]],
+            [self.child_run_id],
+        )
+        self.assertEqual(len(diagnostics["master_tasks"]), 1)
+        self.assertEqual(
+            [run["run_id"] for run in get_active_runs(self.connection)],
+            ["other-run"],
+        )
+
+    def test_postgres_query_failure_returns_nonzero_from_cli(self):
+        failure_dsn = psycopg2.extensions.make_dsn(
+            self.dsn,
+            options=f"-c search_path={self.failure_schema}",
+        )
+        stderr = StringIO()
+        with patch.dict(os.environ, {"AIRFLOW_METADATA_DSN": failure_dsn}):
+            with redirect_stderr(stderr):
+                result = airflow_db.main(
+                    [
+                        "dag-run",
+                        "--dag-id",
+                        "weather_master_pipeline_dag",
+                        "--run-id",
+                        "missing",
+                    ]
+                )
+        self.assertEqual(result, 2)
+        self.assertIn("PostgreSQL query failed", stderr.getvalue())
 
 
 class DirectPostgresHook:
