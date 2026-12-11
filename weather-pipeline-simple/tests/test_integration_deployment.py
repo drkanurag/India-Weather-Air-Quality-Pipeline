@@ -9,6 +9,7 @@ import urllib.request
 
 import pandas as pd
 import psycopg2
+from sqlalchemy import create_engine
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 DAGS_DIR = PROJECT_DIR / "dags"
@@ -21,6 +22,7 @@ from pipeline_utils import (  # noqa: E402
     CITIES,
     get_historical_lookback_days,
     ist_today,
+    read_sql_df,
     verify_csv_file_against_postgres,
 )
 from setup_metabase import DASHBOARD_NAME, load_dotenv  # noqa: E402
@@ -73,13 +75,12 @@ class LiveDeploymentIntegrationTests(unittest.TestCase):
         conn.close()
 
     def test_postgres_tables_kpis_zero_duplicates_and_csv_parity(self):
-        conn = psycopg2.connect(
-            host="127.0.0.1", port=5433, dbname="weather_pipeline_db", user=self.ro_user, password=self.ro_pass
-        )
+        sa_url = f"postgresql+psycopg2://{self.ro_user}:{urllib.parse.quote_plus(self.ro_pass)}@127.0.0.1:5433/weather_pipeline_db"
+        engine = create_engine(sa_url)
         try:
-            kpi_df = pd.read_sql_query(
+            kpi_df = read_sql_df(
+                engine,
                 "SELECT * FROM pipeline_kpi_metrics WHERE run_date = (SELECT MAX(run_date) FROM pipeline_kpi_metrics)",
-                conn,
             ).set_index("kpi_name")
             self.assertEqual(len(kpi_df), 8)
             self.assertEqual(float(kpi_df.loc["duplicate_database_records", "actual_value"]), 0.0)
@@ -109,14 +110,14 @@ class LiveDeploymentIntegrationTests(unittest.TestCase):
             for rel_csv in expected_csv_objects:
                 csv_file = data_dir / rel_csv
                 self.assertTrue(csv_file.exists(), f"Missing CSV: {csv_file}")
-                result = verify_csv_file_against_postgres(csv_file, rel_csv, conn)
+                result = verify_csv_file_against_postgres(csv_file, rel_csv, engine)
                 self.assertTrue(result["spec_matched"], f"No validation spec matched {rel_csv}")
                 self.assertTrue(result["db_verified"], f"DB verification failed for {rel_csv}")
 
-            reports_df = pd.read_sql_query("SELECT * FROM pipeline_execution_reports ORDER BY executed_at DESC LIMIT 10", conn)
+            reports_df = read_sql_df(engine, "SELECT * FROM pipeline_execution_reports ORDER BY executed_at DESC LIMIT 10")
             self.assertFalse(reports_df.empty)
         finally:
-            conn.close()
+            engine.dispose()
 
     def test_metabase_connection_readonly_all_27_cards_and_filters(self):
         session = _local_open(
@@ -192,6 +193,88 @@ class LiveDeploymentIntegrationTests(unittest.TestCase):
         for pid, count in tested_counts.items():
             self.assertGreater(count, 0, f"Filter '{pid}' was not mapped to any dashcard")
         self.assertEqual(len(CITIES), 8)
+
+    def test_backend_api_endpoints_if_configured(self):
+        backend_url = os.environ.get("BACKEND_URL", "").strip().rstrip("/")
+        if not backend_url:
+            self.skipTest("Set BACKEND_URL=http://127.0.0.1:8000 to verify live FastAPI endpoints.")
+        health = _local_open(f"{backend_url}/api/v1/health")
+        self.assertEqual(health["status"], "ok")
+        self.assertTrue(health["database_connected"])
+        self.assertEqual(health["database_role"], "read_only_analytics")
+        self.assertNotIn(self.ro_pass, json.dumps(health))
+
+        for route in (
+            "/api/v1/overview",
+            "/api/v1/weather/live",
+            "/api/v1/air-quality",
+            "/api/v1/cities",
+            "/api/v1/cities/Delhi",
+            "/api/v1/compare?cities=Delhi,Mumbai&days=14",
+            "/api/v1/history?city=Delhi&limit=10",
+            "/api/v1/risk",
+            "/api/v1/forecasts",
+            "/api/v1/quality",
+            "/api/v1/pipeline",
+        ):
+            payload = _local_open(f"{backend_url}{route}")
+            self.assertIsInstance(payload, dict, f"Expected JSON object from {route}")
+
+    def test_master_dag_trigger_chain_if_enabled(self):
+        if os.environ.get("RUN_MASTER_DAG_TEST") != "1":
+            self.skipTest("Set RUN_MASTER_DAG_TEST=1 after triggering weather_master_pipeline_dag.")
+        pg_host = os.environ.get("POSTGRES_HOST", "127.0.0.1")
+        pg_port = int(os.environ.get("POSTGRES_PORT", "5433"))
+        conn = psycopg2.connect(
+            host=pg_host, port=pg_port, dbname="airflow", user=self.pg_user, password=self.pg_pass
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT start_date, end_date
+                    FROM dag_run
+                    WHERE dag_id = 'weather_master_pipeline_dag' AND state = 'success'
+                    ORDER BY start_date DESC
+                    LIMIT 1
+                    """
+                )
+                master_row = cur.fetchone()
+                self.assertIsNotNone(master_row, "No successful weather_master_pipeline_dag run found")
+                master_start, master_end = master_row
+
+                expected_chain = [
+                    "weather_ingestion_dag",
+                    "weather_data_quality_dag",
+                    "weather_features_dag",
+                    "weather_scoring_dag",
+                ]
+                prev_end = master_start
+                for child_dag in expected_chain:
+                    cur.execute(
+                        """
+                        SELECT start_date, end_date
+                        FROM dag_run
+                        WHERE dag_id = %s
+                          AND state = 'success'
+                          AND start_date >= %s
+                          AND end_date <= %s
+                        ORDER BY start_date ASC
+                        LIMIT 1
+                        """,
+                        (child_dag, master_start, master_end),
+                    )
+                    child_row = cur.fetchone()
+                    self.assertIsNotNone(
+                        child_row,
+                        f"Child DAG {child_dag} did not finish inside master run window [{master_start}, {master_end}]",
+                    )
+                    c_start, c_end = child_row
+                    self.assertGreaterEqual(c_start, prev_end)
+                    self.assertLessEqual(c_end, master_end)
+                    prev_end = c_end
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

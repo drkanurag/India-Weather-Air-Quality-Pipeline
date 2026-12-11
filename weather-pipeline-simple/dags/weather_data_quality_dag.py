@@ -11,6 +11,7 @@ from pipeline_utils import (
     WEATHER_HOURLY_VARS,
     dataframe_records,
     ist_today,
+    read_sql_df,
     record_pipeline_execution_report,
     replace_table,
     run_sql_statements,
@@ -53,7 +54,8 @@ DQ_REPORT_COLS = [
 
 def _latest_ingestion_duplicates(postgres, api_dataset_name):
     try:
-        df = postgres.get_pandas_df(
+        df = read_sql_df(
+            postgres,
             """
             SELECT COALESCE(duplicates_detected, 0) AS duplicates_detected
             FROM pipeline_api_metrics
@@ -62,7 +64,7 @@ def _latest_ingestion_duplicates(postgres, api_dataset_name):
             ORDER BY recorded_at DESC
             LIMIT 1
             """,
-            parameters=(api_dataset_name,),
+            params=(api_dataset_name,),
         )
         if df.empty:
             return 0
@@ -106,7 +108,7 @@ def _stage_dq_table(postgres, staging_table, report_df):
 def validate_weather_quality():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     cols = ", ".join(["observed_at", "city", *WEATHER_HOURLY_VARS])
-    df = postgres.get_pandas_df(f"SELECT {cols} FROM weather_raw_hourly")
+    df = read_sql_df(postgres, f"SELECT {cols} FROM weather_raw_hourly")
     ingestion_dups = _latest_ingestion_duplicates(postgres, "weather_hourly")
     report_df, summary = validate_hourly_dataset(
         df,
@@ -122,7 +124,7 @@ def validate_weather_quality():
 def validate_air_quality():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     cols = ", ".join(["observed_at", "city", *AIR_QUALITY_HOURLY_VARS])
-    df = postgres.get_pandas_df(f"SELECT {cols} FROM air_quality_raw_hourly")
+    df = read_sql_df(postgres, f"SELECT {cols} FROM air_quality_raw_hourly")
     ingestion_dups = _latest_ingestion_duplicates(postgres, "air_quality_hourly")
     report_df, summary = validate_hourly_dataset(
         df,
@@ -143,8 +145,8 @@ def evaluate_api_and_build_report(**context):
         raise ValueError("Missing upstream data quality validation summaries")
 
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    weather_report = postgres.get_pandas_df("SELECT * FROM staging.dq_weather_report")
-    aq_report = postgres.get_pandas_df("SELECT * FROM staging.dq_aq_report")
+    weather_report = read_sql_df(postgres, "SELECT * FROM staging.dq_weather_report")
+    aq_report = read_sql_df(postgres, "SELECT * FROM staging.dq_aq_report")
     combined = pd.concat([weather_report, aq_report], ignore_index=True)
     combined["report_date"] = pd.to_datetime(combined["report_date"]).dt.date
 
@@ -177,7 +179,8 @@ def evaluate_api_and_build_report(**context):
         LOGGER.warning("Could not update pipeline_api_metrics validation stage: %s", exc)
 
     try:
-        api_df = postgres.get_pandas_df(
+        api_df = read_sql_df(
+            postgres,
             """
             SELECT success, http_success, parse_success, validation_success, db_ingestion_success
             FROM pipeline_api_metrics

@@ -27,12 +27,14 @@ docker compose up --build -d
 docker compose ps
 ```
 
+- **Web Platform UI (Next.js + FastAPI)**: `http://127.0.0.1:3001` (FastAPI API docs at `http://127.0.0.1:8000/docs`, read-only `metabase_ro` DB account)
 - **Airflow UI**: `http://127.0.0.1:8081` (DAGs start unpaused; trigger `weather_master_pipeline_dag` and `weather_live_dag`)
 - **Metabase UI**: `http://127.0.0.1:3000` (**India Environmental Intelligence Dashboard**, `Asia/Kolkata` timezone, read-only `metabase_ro` DB account)
 
 > **Metabase Image Tag Note:** `docker-compose.yml` uses `metabase/metabase:v0.50.32`. Run `docker pull metabase/metabase:v0.50.32` before starting the stack and replace the tag with a valid Metabase release tag if the pull fails.
 
 ## Key Capabilities
+- **Commercial Full-Stack Platform (`frontend/` + `backend/`)**: 13-page **Next.js 14** + Tailwind CSS + Framer Motion + Recharts + Leaflet interactive web platform powered by a read-only **FastAPI** API (`http://127.0.0.1:8000/api/v1/*`) with Dark/Light modes and mobile responsiveness.
 - **7 Airflow DAGs**: `weather_master_pipeline_dag`, `weather_ingestion_dag`, `weather_data_quality_dag`, `weather_features_dag`, `weather_scoring_dag`, `weather_live_dag`, plus optional `weather_forecast_analytics_dag`.
 - **Automated Data Quality Gate**: Validates completeness, missing values, duplicates, variable ranges, and timestamps into `data_quality_reports` and `data/quality/data_quality_report_<date>.csv` before feature engineering runs.
 - **Timestamp-Aware Live Sync**: Preserves separate weather and air-quality observation timestamps with tolerance/staleness flagging (`weather_live_readings`, 30-day retention).

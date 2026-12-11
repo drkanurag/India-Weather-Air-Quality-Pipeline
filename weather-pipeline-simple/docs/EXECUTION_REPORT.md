@@ -84,3 +84,33 @@ All 13 CSV outputs passed schema, timestamp/date parsing, non-null primary keys,
 
 ### Metabase Dashboard — India Geo Map, 7-Day Forecast, Next-Day PM2.5 & MAD Anomalies
 ![Metabase Dashboard Geo, ML & Anomalies](screenshots/metabase_dashboard_ml_anomalies.png)
+
+## 7. Full-Stack Platform Verification (Next.js 14 + FastAPI + Master DAG Trigger Chain + Headless Chrome)
+
+- **Master DAG End-to-End Trigger Chain Verified (`2026-12-11` UTC)**:
+  - `weather_master_pipeline_dag`: `05:09:06.34+00` → `05:11:14.98+00` (`success`)
+  - Triggered sequentially: `weather_ingestion_dag` (`05:09:08` → `05:09:19`, `success`) → `weather_data_quality_dag` (`05:09:41` → `05:09:48`, `success`) → `weather_features_dag` (`05:10:12` → `05:10:21`, `success`) → `weather_scoring_dag` (`05:10:44` → `05:10:58`, `success`).
+- **SQLAlchemy Compatibility**: Replaced direct DB-API `pandas.read_sql` connections across all DAGs and tests with `read_sql_df` / SQLAlchemy engines (`0` SQLAlchemy compatibility warnings during unit & deployment tests).
+- **Automated Browser & Responsive Verification (`scripts/capture_platform_screenshots.py`)**:
+  - `theme_toggle_light_mode = true`, `mobile_no_horizontal_overflow = true`, `metabase_dashboard_rendered = true`, `metabase_auto_refresh_5min_hash = true` (`#refresh=300`), `metabase_city_filter_applied = true` (`?city=Delhi`), `errors = []`.
+
+### Web Platform Home Landing Page (`/` Desktop `1440×900` — Dark Theme)
+![Web Platform Home Desktop](screenshots/web_home_desktop.png)
+
+### Web Platform Environmental Overview (`/overview` — Dark & Light Theme)
+![Web Platform Overview Dark](screenshots/web_overview_desktop.png)
+![Web Platform Overview Light](screenshots/web_overview_light_desktop.png)
+
+### Interactive India Map (`/map` — Leaflet + Color-Coded US AQI Badges)
+![Web Platform India Map](screenshots/web_map_desktop.png)
+
+### Air Quality, Risk Analysis, ML Forecasts & Airflow Pipeline Telemetry
+![Web Platform Air Quality](screenshots/web_air_quality_desktop.png)
+![Web Platform Risk Analysis](screenshots/web_risk_analysis_desktop.png)
+![Web Platform ML Forecasts](screenshots/web_forecasts_desktop.png)
+![Web Platform Pipeline](screenshots/web_pipeline_desktop.png)
+
+### Responsive Mobile Layout (`/` `390×844`) & Live Authenticated Metabase Refresh (`#refresh=300`)
+![Web Platform Home Mobile](screenshots/web_home_mobile.png)
+![Airflow Master Pipeline Grid](screenshots/airflow_master_pipeline_grid.png)
+![Metabase Dashboard Filtered + 5-Min Refresh](screenshots/metabase_dashboard_overview.png)

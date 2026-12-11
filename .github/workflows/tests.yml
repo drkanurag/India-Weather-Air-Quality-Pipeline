@@ -30,6 +30,37 @@ jobs:
       - name: Run unit and regression tests
         run: python -m unittest discover -s tests -p "test_pipeline.py" -v
 
+  backend-and-frontend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FastAPI backend test dependencies and run tests
+        working-directory: weather-pipeline-simple
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          python -m unittest discover -s backend/tests -v
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: weather-pipeline-simple/frontend/package-lock.json
+
+      - name: Install frontend dependencies and build Next.js app
+        working-directory: weather-pipeline-simple/frontend
+        run: |
+          npm ci
+          npm run build
+
   postgres-integration-tests:
     runs-on: ubuntu-latest
     services:
@@ -61,7 +92,7 @@ jobs:
       - name: Install PostgreSQL test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas numpy psycopg2-binary requests
+          pip install pandas numpy psycopg2-binary sqlalchemy requests
 
       - name: Run PostgreSQL 15 integration and migration tests
         env:
@@ -96,7 +127,7 @@ jobs:
         run: python -m unittest discover -s tests -p "test_integration_api.py" -v
 
   docker-compose-deployment:
-    needs: [unit-tests, postgres-integration-tests]
+    needs: [unit-tests, backend-and-frontend-tests, postgres-integration-tests]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -113,7 +144,7 @@ jobs:
       - name: Install host test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas numpy psycopg2-binary requests cryptography
+          pip install pandas numpy psycopg2-binary sqlalchemy requests cryptography
 
       - name: Prepare .env, permissions, and start Docker Compose stack
         run: |
@@ -144,8 +175,8 @@ jobs:
           docker compose up --build -d
           READY=0
           for i in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:8081/health >/dev/null && curl -sf http://127.0.0.1:3000/api/health >/dev/null; then
-              echo "Airflow & Metabase healthy at attempt ${i}"
+            if curl -sf http://127.0.0.1:8081/health >/dev/null && curl -sf http://127.0.0.1:3000/api/health >/dev/null && curl -sf http://127.0.0.1:8000/api/v1/health >/dev/null && curl -sf http://127.0.0.1:3001 >/dev/null; then
+              echo "Airflow, Metabase, FastAPI, & Next.js healthy at attempt ${i}"
               READY=1
               break
             fi
@@ -159,16 +190,40 @@ jobs:
           fi
           curl -sf http://127.0.0.1:8081/health
           curl -sf http://127.0.0.1:3000/api/health
+          curl -sf http://127.0.0.1:8000/api/v1/health
 
-      - name: Execute Airflow DAGs and provision Metabase dashboard
+      - name: Execute Master DAG trigger chain, live/analytics DAGs, and provision Metabase
         run: |
           LIVE_TS_1=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
           docker exec airflow-scheduler airflow dags test weather_live_dag "$LIVE_TS_1"
           sleep 2
-          EXEC_DATE=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
-          for dag_id in weather_live_dag weather_ingestion_dag weather_data_quality_dag weather_features_dag weather_scoring_dag weather_forecast_analytics_dag; do
-            docker exec airflow-scheduler airflow dags test "$dag_id" "$EXEC_DATE"
+          LIVE_TS_2=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
+          docker exec airflow-scheduler airflow dags test weather_live_dag "$LIVE_TS_2"
+          docker exec airflow-scheduler airflow dags unpause weather_master_pipeline_dag || true
+          for child in weather_ingestion_dag weather_data_quality_dag weather_features_dag weather_scoring_dag; do
+            docker exec airflow-scheduler airflow dags unpause "$child" || true
           done
+          docker exec airflow-scheduler airflow dags trigger weather_master_pipeline_dag
+          MASTER_DONE=0
+          for i in $(seq 1 90); do
+            STATE=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' ORDER BY execution_date DESC LIMIT 1;" | tr -d '[:space:]')
+            if [ "$STATE" = "success" ]; then
+              MASTER_DONE=1
+              echo "Master DAG completed successfully at attempt ${i}"
+              break
+            elif [ "$STATE" = "failed" ]; then
+              echo "Master DAG failed!"
+              docker exec postgres psql -U airflow -d airflow -c "SELECT dag_id, state, execution_date FROM dag_run ORDER BY execution_date DESC LIMIT 10;"
+              exit 1
+            fi
+            sleep 4
+          done
+          if [ "$MASTER_DONE" -ne 1 ]; then
+            echo "Master DAG did not complete within timeout"
+            exit 1
+          fi
+          EXEC_DATE=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
+          docker exec airflow-scheduler airflow dags test weather_forecast_analytics_dag "$EXEC_DATE"
           sudo chmod -R a+rX logs data
           python - <<'PY'
           import json, os, urllib.request
@@ -191,9 +246,25 @@ jobs:
           PY
           python metabase/setup_metabase.py
 
-      - name: Wait for background scheduler runs and verify live deployment tests
+      - name: Capture automated Playwright screenshots and verify Metabase auto-refresh
+        run: |
+          pip install playwright
+          playwright install chromium
+          python scripts/capture_platform_screenshots.py
+
+      - name: Upload Playwright verification screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-verification-screenshots
+          path: weather-pipeline-simple/docs/screenshots/
+
+      - name: Verify live deployment, FastAPI endpoints, and Master DAG trigger chain
         env:
           RUN_DEPLOYMENT_TESTS: "1"
+          RUN_MASTER_DAG_TEST: "1"
+          BACKEND_URL: http://127.0.0.1:8000
+          AIRFLOW_ADMIN_USER: admin
         run: |
           for i in $(seq 1 30); do
             ACTIVE=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT COUNT(*) FROM dag_run WHERE state IN ('queued', 'running');" 2>/dev/null || echo "0")
