@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
@@ -46,23 +46,45 @@ export default function HomePage() {
   const [selectedCity, setSelectedCity] = useState<string>("Delhi");
   const [error, setError] = useState<string | null>(null);
 
+  const fetchData = useCallback(() => {
+    return fetchApi<OverviewResponse>("/api/v1/overview");
+  }, []);
+
+  const applyOverview = (res: OverviewResponse) => {
+    setData(res);
+    setSelectedCity((prev) =>
+      res.cities.length > 0 && !res.cities.some((c) => c.city === prev)
+        ? res.cities[0].city
+        : prev
+    );
+  };
+
   const load = async () => {
     try {
       setError(null);
-      const res = await fetchApi<OverviewResponse>("/api/v1/overview");
-      setData(res);
-      if (res.cities.length > 0 && !res.cities.some((c) => c.city === selectedCity)) {
-        setSelectedCity(res.cities[0].city);
-      }
+      const res = await fetchData();
+      applyOverview(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to fetch platform overview");
     }
   };
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    let cancelled = false;
+    fetchData()
+      .then((res) => {
+        if (cancelled) return;
+        applyOverview(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to fetch platform overview");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchData]);
 
   const activeCity = useMemo(() => {
     if (!data?.cities?.length) return null;

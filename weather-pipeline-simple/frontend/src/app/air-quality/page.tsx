@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -39,11 +39,15 @@ export default function AirQualityPage() {
   const [days, setDays] = useState(30);
   const [error, setError] = useState<string | null>(null);
 
+  const fetchData = useCallback(() => {
+    const qCity = selectedCity !== "All" ? `&city=${encodeURIComponent(selectedCity)}` : "";
+    return fetchApi<AirQualityResponse>(`/api/v1/air-quality?days=${days}${qCity}`);
+  }, [selectedCity, days]);
+
   const load = async () => {
     try {
       setError(null);
-      const qCity = selectedCity !== "All" ? `&city=${encodeURIComponent(selectedCity)}` : "";
-      const res = await fetchApi<AirQualityResponse>(`/api/v1/air-quality?days=${days}${qCity}`);
+      const res = await fetchData();
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load air quality data");
@@ -51,9 +55,21 @@ export default function AirQualityPage() {
   };
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedCity, days]);
+    let cancelled = false;
+    fetchData()
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load air quality data");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchData]);
 
   const trendSeries = useMemo(() => {
     if (!data?.trend) return [];

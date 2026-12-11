@@ -253,6 +253,28 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/v1/history?start_date=bad-date").status_code, 400)
             self.assertEqual(self.client.get("/api/v1/compare?cities=InvalidOnly").status_code, 400)
 
+    def test_frontend_security_and_runtime_hardening(self):
+        project_root = BACKEND_DIR.parent
+        frontend_dir = project_root / "frontend"
+
+        pkg = (frontend_dir / "package.json").read_text(encoding="utf-8")
+        self.assertIn('"node": ">=24 <25"', pkg)
+        self.assertIn('"eslint .",', pkg)
+        self.assertIn('"next typegen && tsc --noEmit"', pkg)
+
+        dockerfile_text = (frontend_dir / "Dockerfile").read_text(encoding="utf-8")
+        self.assertEqual(dockerfile_text.count("FROM node:24-alpine"), 3)
+        self.assertNotIn("node:20-alpine", dockerfile_text)
+
+        proxy_text = (frontend_dir / "src" / "app" / "api" / "v1" / "[...path]" / "route.ts").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("params: Promise<{ path: string[] }>", proxy_text)
+        self.assertIn("await context.params", proxy_text)
+        self.assertIn("ALLOWED_API_ROOTS", proxy_text)
+        self.assertIn("AbortSignal.timeout(15000)", proxy_text)
+        self.assertIn('redirect: "error"', proxy_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -85,7 +85,13 @@ All 13 CSV outputs passed schema, timestamp/date parsing, non-null primary keys,
 ### Metabase Dashboard — India Geo Map, 7-Day Forecast, Next-Day PM2.5 & MAD Anomalies
 ![Metabase Dashboard Geo, ML & Anomalies](screenshots/metabase_dashboard_ml_anomalies.png)
 
-## 7. Full-Stack Platform Verification (Next.js 14 + FastAPI + Master DAG Trigger Chain + Headless Chrome)
+## 7. Full-Stack Platform Verification (Next.js 16 + React 19 + Node 24 LTS + FastAPI + Master DAG Trigger Chain + Headless Chrome)
+
+- **Security & Runtime Upgrade (`main`)**:
+  - Resolved all 10 baseline `npm audit` vulnerabilities (`5 moderate`, `4 high`, `1 critical`) -> **0 vulnerabilities** (`npm audit` and `npm audit --omit=dev`).
+  - Upgraded `next` (`14.2.21` -> `16.5.1`), `react` / `react-dom` (`18.3.1` -> `19.3.1`), `eslint` (`8.57.1` -> `9.39.5` flat config), `eslint-config-next` (`16.5.1`), `postcss` (`8.5.34`), `framer-motion` (`12.43.0`), `recharts` (`2.15.4`), `lucide-react` (`1.90.0`), and runtime Node.js (`20-alpine` -> `24-alpine` LTS in `frontend/Dockerfile`, `package.json`, and `.github/workflows/tests.yml`).
+  - Hardened `src/app/api/v1/[...path]/route.ts` with Next.js 16 async `await context.params`, strict path-traversal rejection, `ALLOWED_API_ROOTS` allowlist (`400` on disallowed roots), `AbortSignal.timeout(15000)`, `redirect: "error"`, and self-hosted `@fontsource-variable/inter` fonts (`next/font/local`) with zero external build-time font requests.
+  - Verified Metabase `v0.50.32` strict CSP remains unmodified (`_is_metabase_asset_fallback_csp_event` confirms all 5 `/app/dist/*.js` bundles load with HTTP 2xx).
 
 - **Master DAG End-to-End Trigger Chain Verified (`2026-12-11` UTC)**:
   - `weather_master_pipeline_dag`: `05:09:06.34+00` → `05:11:14.98+00` (`success`)

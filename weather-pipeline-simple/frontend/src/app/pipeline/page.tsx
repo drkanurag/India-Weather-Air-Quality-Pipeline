@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { ArrowRight, CheckCircle2, ExternalLink, FileSpreadsheet, GitBranch, Server, XCircle } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { ErrorState, KpiCard, LoadingGrid } from "@/components/KpiCard";
@@ -48,10 +48,14 @@ export default function PipelinePage() {
   const [data, setData] = useState<PipelineResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const fetchData = useCallback(() => {
+    return fetchApi<PipelineResponse>("/api/v1/pipeline");
+  }, []);
+
   const load = async () => {
     try {
       setError(null);
-      const res = await fetchApi<PipelineResponse>("/api/v1/pipeline");
+      const res = await fetchData();
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load pipeline telemetry");
@@ -59,8 +63,21 @@ export default function PipelinePage() {
   };
 
   useEffect(() => {
-    load();
-  }, []);
+    let cancelled = false;
+    fetchData()
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load pipeline telemetry");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchData]);
 
   const batchChain = [
     { id: "weather_master_pipeline_dag", title: "Master Orchestrator", schedule: "06:00 IST Daily" },

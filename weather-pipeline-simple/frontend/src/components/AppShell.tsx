@@ -48,23 +48,13 @@ const NAV_ITEMS: NavItem[] = [
   { href: "/about", label: "About", icon: Info },
 ];
 
-export function AppShell({
-  title,
-  subtitle,
-  children,
-  headerRight,
-}: {
-  title: string;
-  subtitle?: string;
-  children: React.ReactNode;
-  headerRight?: React.ReactNode;
-}) {
-  const pathname = usePathname();
-  const { theme, toggleTheme } = useTheme();
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const reduceMotion = useReducedMotion();
+interface NavLinksProps {
+  pathname: string;
+  onNavigate?: () => void;
+}
 
-  const NavLinks = ({ onNavigate }: { onNavigate?: () => void }) => (
+function NavLinks({ pathname, onNavigate }: NavLinksProps) {
+  return (
     <nav aria-label="Primary navigation" className="space-y-1">
       {NAV_ITEMS.map((item) => {
         const Icon = item.icon;
@@ -87,6 +77,23 @@ export function AppShell({
       })}
     </nav>
   );
+}
+
+export function AppShell({
+  title,
+  subtitle,
+  children,
+  headerRight,
+}: {
+  title: string;
+  subtitle?: string;
+  children: React.ReactNode;
+  headerRight?: React.ReactNode;
+}) {
+  const pathname = usePathname();
+  const { theme, toggleTheme } = useTheme();
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const reduceMotion = useReducedMotion();
 
   return (
     <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -102,7 +109,7 @@ export function AppShell({
           </div>
         </Link>
 
-        <NavLinks />
+        <NavLinks pathname={pathname} />
 
         <div className="mt-auto pt-6 border-t border-[var(--border-subtle)]">
           <div className="rounded-xl p-3 bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs space-y-1">
@@ -151,7 +158,7 @@ export function AppShell({
                   <X className="w-5 h-5" />
                 </button>
               </div>
-              <NavLinks onNavigate={() => setMobileOpen(false)} />
+              <NavLinks pathname={pathname} onNavigate={() => setMobileOpen(false)} />
             </motion.aside>
           </>
         ) : null}

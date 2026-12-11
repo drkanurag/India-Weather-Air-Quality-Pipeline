@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -33,12 +33,16 @@ export default function ComparePage() {
   const [data, setData] = useState<CompareResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const fetchData = useCallback(() => {
+    const q = encodeURIComponent(selected.join(","));
+    return fetchApi<CompareResponse>(`/api/v1/compare?cities=${q}&days=${days}`);
+  }, [selected, days]);
+
   const load = async () => {
     if (selected.length === 0) return;
     try {
       setError(null);
-      const q = encodeURIComponent(selected.join(","));
-      const res = await fetchApi<CompareResponse>(`/api/v1/compare?cities=${q}&days=${days}`);
+      const res = await fetchData();
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to compare cities");
@@ -46,9 +50,22 @@ export default function ComparePage() {
   };
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected, days]);
+    if (selected.length === 0) return;
+    let cancelled = false;
+    fetchData()
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to compare cities");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected.length, fetchData]);
 
   const toggleCity = (city: string) => {
     setSelected((prev) => {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   CartesianGrid,
   Legend,
@@ -34,12 +34,16 @@ export default function LiveWeatherPage() {
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
+  const fetchData = useCallback(() => {
+    const q = cityFilter !== "All" ? `?city=${encodeURIComponent(cityFilter)}` : "";
+    return fetchApi<LiveWeatherResponse>(`/api/v1/weather/live${q}`);
+  }, [cityFilter]);
+
   const load = async () => {
     try {
       setRefreshing(true);
       setError(null);
-      const q = cityFilter !== "All" ? `?city=${encodeURIComponent(cityFilter)}` : "";
-      const res = await fetchApi<LiveWeatherResponse>(`/api/v1/weather/live${q}`);
+      const res = await fetchData();
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to fetch live weather");
@@ -49,9 +53,21 @@ export default function LiveWeatherPage() {
   };
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cityFilter]);
+    let cancelled = false;
+    fetchData()
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to fetch live weather");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchData]);
 
   const seriesPivot = useMemo(() => {
     if (!data?.series_24h) return [];

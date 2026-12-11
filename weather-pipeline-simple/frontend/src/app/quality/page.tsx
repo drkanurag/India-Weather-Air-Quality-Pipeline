@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Activity, AlertTriangle, CheckCircle2, XCircle } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { EmptyNotice, ErrorState, KpiCard, LoadingGrid } from "@/components/KpiCard";
@@ -47,10 +47,14 @@ export default function QualityPage() {
   const [data, setData] = useState<QualityResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const fetchData = useCallback(() => {
+    return fetchApi<QualityResponse>("/api/v1/quality");
+  }, []);
+
   const load = async () => {
     try {
       setError(null);
-      const res = await fetchApi<QualityResponse>("/api/v1/quality");
+      const res = await fetchData();
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load data quality & KPIs");
@@ -58,8 +62,21 @@ export default function QualityPage() {
   };
 
   useEffect(() => {
-    load();
-  }, []);
+    let cancelled = false;
+    fetchData()
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load data quality & KPIs");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchData]);
 
   const statusBadge = (status: string) => {
     if (status === "PASS" || status === "MET") return "#22C55E";

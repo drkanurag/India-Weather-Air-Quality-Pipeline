@@ -20,6 +20,7 @@ def get_engine():
             pool_pre_ping=True,
             pool_size=5,
             max_overflow=10,
+            connect_args={"connect_timeout": 5},
         )
     return _ENGINE
 

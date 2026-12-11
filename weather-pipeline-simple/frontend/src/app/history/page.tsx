@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Area,
   AreaChart,
@@ -30,15 +30,19 @@ export default function HistoryPage() {
   const [data, setData] = useState<HistoryResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const fetchData = useCallback(() => {
+    const params = new URLSearchParams();
+    if (city !== "All") params.set("city", city);
+    if (startDate) params.set("start_date", startDate);
+    if (endDate) params.set("end_date", endDate);
+    params.set("limit", "180");
+    return fetchApi<HistoryResponse>(`/api/v1/history?${params.toString()}`);
+  }, [city, startDate, endDate]);
+
   const load = async () => {
     try {
       setError(null);
-      const params = new URLSearchParams();
-      if (city !== "All") params.set("city", city);
-      if (startDate) params.set("start_date", startDate);
-      if (endDate) params.set("end_date", endDate);
-      params.set("limit", "180");
-      const res = await fetchApi<HistoryResponse>(`/api/v1/history?${params.toString()}`);
+      const res = await fetchData();
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load historical records");
@@ -46,9 +50,21 @@ export default function HistoryPage() {
   };
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [city, startDate, endDate]);
+    let cancelled = false;
+    fetchData()
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load historical records");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchData]);
 
   const orderedSeries = useMemo(() => {
     if (!data?.rows) return [];

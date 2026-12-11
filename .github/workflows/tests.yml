@@ -50,18 +50,37 @@ jobs:
           pip install -r backend/requirements.txt
           python -m unittest discover -s backend/tests -v
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 24 LTS
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: weather-pipeline-simple/frontend/package-lock.json
 
-      - name: Install frontend dependencies and build Next.js app
+      - name: Install frontend dependencies and enforce security gates
         working-directory: weather-pipeline-simple/frontend
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
         run: |
           npm ci
+          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=high
+          npm run lint
+          npm run typecheck
           npm run build
+
+      - name: Generate frontend npm audit report
+        if: always()
+        working-directory: weather-pipeline-simple/frontend
+        run: npm audit --json > npm-audit-report.json || true
+
+      - name: Upload frontend security audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-npm-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: weather-pipeline-simple/frontend/npm-audit-report.json
+          if-no-files-found: warn
 
   postgres-integration-tests:
     runs-on: ubuntu-latest

@@ -183,11 +183,7 @@ export function AnimatedCounter({
   const [display, setDisplay] = useState<number>(value ?? 0);
 
   useEffect(() => {
-    if (value === null || value === undefined || Number.isNaN(value)) return;
-    if (reduceMotion) {
-      setDisplay(value);
-      return;
-    }
+    if (value === null || value === undefined || Number.isNaN(value) || reduceMotion) return;
     const start = 0;
     const duration = 550;
     const startTime = performance.now();
@@ -208,9 +204,10 @@ export function AnimatedCounter({
   if (value === null || value === undefined || Number.isNaN(value)) {
     return <span className="text-[var(--text-muted)] text-sm font-medium">{fallback}</span>;
   }
+  const renderedValue = reduceMotion ? value : display;
   return (
     <span>
-      {display.toFixed(decimals)}
+      {renderedValue.toFixed(decimals)}
       {suffix}
     </span>
   );

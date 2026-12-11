@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -17,7 +17,7 @@ import { AlertCircle, ShieldAlert } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { EmptyNotice, ErrorState, LoadingGrid } from "@/components/KpiCard";
 import { RiskMeter } from "@/components/WeatherAnimations";
-import { CITY_PALETTE, fetchApi, getRiskColor } from "@/lib/api";
+import { CITY_PALETTE, fetchApi } from "@/lib/api";
 import type { RiskScoreRecord } from "@/lib/types";
 
 interface WeeklyHeatCell {
@@ -58,11 +58,15 @@ export default function RiskAnalysisPage() {
   const [categoryFilter, setCategoryFilter] = useState("All");
   const [error, setError] = useState<string | null>(null);
 
+  const fetchData = useCallback(() => {
+    const q = categoryFilter !== "All" ? `?risk_category=${encodeURIComponent(categoryFilter)}` : "";
+    return fetchApi<RiskResponse>(`/api/v1/risk${q}`);
+  }, [categoryFilter]);
+
   const load = async () => {
     try {
       setError(null);
-      const q = categoryFilter !== "All" ? `?risk_category=${encodeURIComponent(categoryFilter)}` : "";
-      const res = await fetchApi<RiskResponse>(`/api/v1/risk${q}`);
+      const res = await fetchData();
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load risk analysis");
@@ -70,9 +74,21 @@ export default function RiskAnalysisPage() {
   };
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [categoryFilter]);
+    let cancelled = false;
+    fetchData()
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load risk analysis");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchData]);
 
   const historySeries = useMemo(() => {
     if (!data?.history) return [];

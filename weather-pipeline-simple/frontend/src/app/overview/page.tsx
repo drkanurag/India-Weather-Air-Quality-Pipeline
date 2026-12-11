@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Area,
   AreaChart,
@@ -52,10 +52,14 @@ export default function OverviewPage() {
   const [cityDetail, setCityDetail] = useState<CityDetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const fetchOverview = useCallback(() => {
+    return fetchApi<OverviewResponse>("/api/v1/overview");
+  }, []);
+
   const loadOverview = async () => {
     try {
       setError(null);
-      const res = await fetchApi<OverviewResponse>("/api/v1/overview");
+      const res = await fetchOverview();
       setOverview(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load environmental overview");
@@ -63,8 +67,21 @@ export default function OverviewPage() {
   };
 
   useEffect(() => {
-    loadOverview();
-  }, []);
+    let cancelled = false;
+    fetchOverview()
+      .then((res) => {
+        if (cancelled) return;
+        setOverview(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load environmental overview");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchOverview]);
 
   useEffect(() => {
     if (!selectedCity) return;

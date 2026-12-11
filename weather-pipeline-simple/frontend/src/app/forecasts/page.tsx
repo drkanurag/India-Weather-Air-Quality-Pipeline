@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -56,10 +56,14 @@ export default function ForecastsPage() {
   const [selectedCity, setSelectedCity] = useState("Delhi");
   const [error, setError] = useState<string | null>(null);
 
+  const fetchData = useCallback(() => {
+    return fetchApi<ForecastsResponse>("/api/v1/forecasts");
+  }, []);
+
   const load = async () => {
     try {
       setError(null);
-      const res = await fetchApi<ForecastsResponse>("/api/v1/forecasts");
+      const res = await fetchData();
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load ML forecasts");
@@ -67,8 +71,21 @@ export default function ForecastsPage() {
   };
 
   useEffect(() => {
-    load();
-  }, []);
+    let cancelled = false;
+    fetchData()
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load ML forecasts");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchData]);
 
   const city7Day = useMemo(
     () =>

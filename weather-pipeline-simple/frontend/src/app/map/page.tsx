@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { MapPin, Sparkles } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
@@ -27,15 +27,25 @@ export default function MapPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const fetchCities = useCallback(() => {
+    return fetchApi<CitiesResponse>("/api/v1/cities");
+  }, []);
+
+  const applyCities = (res: CitiesResponse) => {
+    setCities(res.cities);
+    setSelectedCity((prev) =>
+      res.cities.length > 0 && !res.cities.some((c) => c.city === prev)
+        ? res.cities[0].city
+        : prev
+    );
+  };
+
   const loadCities = async () => {
     try {
       setLoading(true);
       setError(null);
-      const res = await fetchApi<CitiesResponse>("/api/v1/cities");
-      setCities(res.cities);
-      if (res.cities.length > 0 && !res.cities.some((c) => c.city === selectedCity)) {
-        setSelectedCity(res.cities[0].city);
-      }
+      const res = await fetchCities();
+      applyCities(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load city map markers");
     } finally {
@@ -44,9 +54,24 @@ export default function MapPage() {
   };
 
   useEffect(() => {
-    loadCities();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    let cancelled = false;
+    fetchCities()
+      .then((res) => {
+        if (cancelled) return;
+        applyCities(res);
+        setError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load city map markers");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchCities]);
 
   useEffect(() => {
     if (!selectedCity) return;
