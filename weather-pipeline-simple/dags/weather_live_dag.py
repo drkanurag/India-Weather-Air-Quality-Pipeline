@@ -200,7 +200,9 @@ def append_to_postgres():
                 "DELETE FROM weather_live_readings WHERE observed_at < NOW() - INTERVAL '30 days'",
                 """
                 UPDATE pipeline_api_metrics
-                SET db_ingestion_success = TRUE,
+                SET db_ingestion_success = COALESCE(http_success, FALSE)
+                                          AND COALESCE(parse_success, FALSE)
+                                          AND COALESCE(validation_success, FALSE),
                     processing_status = CASE
                         WHEN COALESCE(http_success, FALSE)
                          AND COALESCE(parse_success, FALSE)
@@ -250,7 +252,7 @@ def append_to_postgres():
                 failure_reason=str(exc),
             )
         except Exception:
-            pass
+            LOGGER.exception("Could not record the failed live PostgreSQL ingestion status")
         raise
     ensure_readonly_analytics_role(postgres)
 

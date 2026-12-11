@@ -230,7 +230,9 @@ class LiveDeploymentIntegrationTests(unittest.TestCase):
 
     def test_master_dag_trigger_chain_if_enabled(self):
         if os.environ.get("RUN_MASTER_DAG_TEST") != "1":
-            self.skipTest("Set RUN_MASTER_DAG_TEST=1 after triggering weather_master_pipeline_dag.")
+            self.skipTest("Set RUN_MASTER_DAG_TEST=1 and MASTER_DAG_RUN_ID after triggering the master DAG.")
+        master_run_id = os.environ.get("MASTER_DAG_RUN_ID", "").strip()
+        self.assertTrue(master_run_id, "MASTER_DAG_RUN_ID must identify the exact master DAG run to verify")
         pg_host = os.environ.get("POSTGRES_HOST", "127.0.0.1")
         pg_port = int(os.environ.get("POSTGRES_PORT", "5433"))
         conn = psycopg2.connect(
@@ -242,13 +244,17 @@ class LiveDeploymentIntegrationTests(unittest.TestCase):
                     """
                     SELECT start_date, end_date
                     FROM dag_run
-                    WHERE dag_id = 'weather_master_pipeline_dag' AND state = 'success'
-                    ORDER BY start_date DESC
-                    LIMIT 1
-                    """
+                    WHERE dag_id = 'weather_master_pipeline_dag'
+                      AND run_id = %s
+                      AND state = 'success'
+                    """,
+                    (master_run_id,),
                 )
                 master_row = cur.fetchone()
-                self.assertIsNotNone(master_row, "No successful weather_master_pipeline_dag run found")
+                self.assertIsNotNone(
+                    master_row,
+                    f"Master DAG run {master_run_id!r} did not complete successfully",
+                )
                 master_start, master_end = master_row
 
                 expected_chain = [
@@ -259,23 +265,24 @@ class LiveDeploymentIntegrationTests(unittest.TestCase):
                 ]
                 prev_end = master_start
                 for child_dag in expected_chain:
+                    child_run_id = f"{master_run_id}__{child_dag}"
                     cur.execute(
                         """
                         SELECT start_date, end_date
                         FROM dag_run
                         WHERE dag_id = %s
+                          AND run_id = %s
                           AND state = 'success'
                           AND start_date >= %s
                           AND end_date <= %s
-                        ORDER BY start_date ASC
-                        LIMIT 1
                         """,
-                        (child_dag, master_start, master_end),
+                        (child_dag, child_run_id, master_start, master_end),
                     )
                     child_row = cur.fetchone()
                     self.assertIsNotNone(
                         child_row,
-                        f"Child DAG {child_dag} did not finish inside master run window [{master_start}, {master_end}]",
+                        f"Child DAG {child_dag} run {child_run_id!r} did not finish inside "
+                        f"master run window [{master_start}, {master_end}]",
                     )
                     c_start, c_end = child_row
                     self.assertGreaterEqual(c_start, prev_end)

@@ -98,8 +98,11 @@ class PipelineUtilsTests(unittest.TestCase):
         session = _http_session()
         adapter = session.get_adapter("https://")
         self.assertEqual(adapter.max_retries.total, 3)
+        self.assertEqual(adapter.max_retries.connect, 3)
+        self.assertEqual(adapter.max_retries.read, 3)
         self.assertEqual(adapter.max_retries.backoff_factor, 1.0)
         self.assertIn(429, adapter.max_retries.status_forcelist)
+        self.assertFalse(adapter.max_retries.respect_retry_after_header)
 
     def test_fetch_open_meteo_with_metrics_success_and_http_400_reason(self):
         mock_ok = MagicMock()
@@ -113,6 +116,7 @@ class PipelineUtilsTests(unittest.TestCase):
             payload, metric = fetch_open_meteo_with_metrics(
                 WEATHER_ENDPOINT, {"hourly": "temperature_2m"}, dataset_name="weather_hourly"
             )
+            self.assertEqual(mock_session.get.call_args.kwargs["timeout"], (5, 25))
             self.assertEqual(len(payload), 8)
             self.assertTrue(metric["http_success"])
             self.assertEqual(metric["processing_status"], "PENDING")
@@ -140,6 +144,24 @@ class PipelineUtilsTests(unittest.TestCase):
                 fetch_open_meteo_json(WEATHER_ENDPOINT, {"hourly": "invalid_var"})
             self.assertFalse(ctx.exception.api_metric["success"])
             self.assertEqual(ctx.exception.api_metric["http_status"], 400)
+
+        mock_session.get.side_effect = TimeoutError("connection timed out")
+        with patch("pipeline_utils._http_session", return_value=mock_session):
+            with self.assertRaisesRegex(TimeoutError, "connection timed out") as ctx:
+                fetch_open_meteo_with_metrics(WEATHER_ENDPOINT, {"hourly": "temperature_2m"})
+        self.assertFalse(ctx.exception.api_metric["http_success"])
+        self.assertIn("connection timed out", ctx.exception.api_metric["error_reason"])
+
+    def test_live_ingestion_propagates_weather_api_failure(self):
+        from weather_live_dag import fetch_live_readings
+
+        with (
+            patch("weather_live_dag.PostgresHook"),
+            patch("weather_live_dag.fetch_open_meteo_with_metrics", side_effect=TimeoutError("API timed out")),
+            patch("weather_live_dag.send_pipeline_alert"),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "API timed out"):
+                fetch_live_readings()
 
     def test_parse_open_meteo_response_and_drop_future_hours(self):
         now_ist = datetime(2026, 12, 10, 10, 0, tzinfo=IST)
@@ -1030,8 +1052,15 @@ class DagStructureTests(unittest.TestCase):
                 self.assertIn(downstream, dag.get_task(upstream).downstream_task_ids)
 
         master_dag = dagbag.dags["weather_master_pipeline_dag"]
+        self.assertEqual(
+            master_dag.dagrun_timeout,
+            timedelta(minutes=int(os.environ.get("MASTER_DAG_DEADLINE_MINUTES", "180"))),
+        )
         for task in master_dag.tasks:
             self.assertIsNotNone(task.execution_timeout)
+            self.assertEqual(task.retries, 0)
+            self.assertEqual(task.poke_interval, 20)
+            self.assertTrue(task.trigger_run_id.endswith(f"__{task.trigger_dag_id}"))
 
 
 if __name__ == "__main__":

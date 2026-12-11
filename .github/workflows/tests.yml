@@ -129,6 +129,9 @@ jobs:
   docker-compose-deployment:
     needs: [unit-tests, backend-and-frontend-tests, postgres-integration-tests]
     runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      MASTER_DAG_DEADLINE_MINUTES: "180"
     defaults:
       run:
         working-directory: weather-pipeline-simple
@@ -157,6 +160,7 @@ jobs:
                   "POSTGRES_PASSWORD=ci_pg_password_2026",
                   "AIRFLOW_ADMIN_PASSWORD=ci_admin_password_2026",
                   f"AIRFLOW_FERNET_KEY={Fernet.generate_key().decode()}",
+                  "AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=true",
                   "METABASE_ANALYTICS_USER=metabase_ro",
                   "METABASE_ANALYTICS_PASSWORD=ci_ro_password_2026",
                   "METABASE_URL=http://127.0.0.1:3000",
@@ -164,6 +168,7 @@ jobs:
                   "METABASE_PASSWORD=CiMetabasePass2026!",
                   "BACKEND_CORS_ORIGINS=http://127.0.0.1:3001,http://localhost:3001",
                   "PIPELINE_HISTORICAL_DAYS=90",
+                  "MASTER_DAG_DEADLINE_MINUTES=180",
                   "PIPELINE_ALERTS_ENABLED=false",
               ]) + "\n",
               encoding="utf-8",
@@ -187,6 +192,21 @@ jobs:
             echo "Services failed to become healthy within 300s"
             docker compose ps
             docker compose logs --tail=60
+            exit 1
+          fi
+          SCHEDULER_READY=0
+          for i in $(seq 1 90); do
+            if curl -sf http://127.0.0.1:8081/health | python -c 'import json,sys; h=json.load(sys.stdin); raise SystemExit(0 if h.get("scheduler", {}).get("status") == "healthy" else 1)'; then
+              echo "Airflow scheduler is healthy at attempt ${i}"
+              SCHEDULER_READY=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$SCHEDULER_READY" -ne 1 ]; then
+            echo "Airflow scheduler did not become healthy within 450s"
+            docker compose ps
+            docker compose logs --tail=100 airflow-scheduler airflow-webserver
             exit 1
           fi
           curl -sf http://127.0.0.1:8081/health
@@ -213,36 +233,107 @@ jobs:
 
       - name: Execute Master DAG trigger chain, live/analytics DAGs, and verify data readiness
         run: |
+          docker exec airflow-scheduler airflow dags pause weather_live_dag
+          docker exec airflow-scheduler airflow dags pause weather_forecast_analytics_dag
+          docker exec airflow-scheduler airflow dags pause weather_master_pipeline_dag
+
+          assert_dag_test_success() {
+            dag_id="$1"
+            execution_date="$2"
+            run_state=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT state FROM dag_run WHERE dag_id = '${dag_id}' AND execution_date = '${execution_date}'::timestamptz;" | tr -d '[:space:]')
+            run_id=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT run_id FROM dag_run WHERE dag_id = '${dag_id}' AND execution_date = '${execution_date}'::timestamptz;" | tr -d '[:space:]')
+            if [ "$run_state" != "success" ]; then
+              echo "DAG test ${dag_id} at ${execution_date} ended in state '${run_state:-missing}'"
+              docker exec postgres psql -U airflow -d airflow -c "SELECT task_id, state, try_number FROM task_instance WHERE dag_id = '${dag_id}' AND run_id = '${run_id}' ORDER BY task_id;"
+              exit 1
+            fi
+            task_counts=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT COUNT(*), COUNT(*) FILTER (WHERE state <> 'success') FROM task_instance WHERE dag_id = '${dag_id}' AND run_id = '${run_id}';" | tr -d '[:space:]')
+            expected_tasks=3
+            if [ "$dag_id" = "weather_forecast_analytics_dag" ]; then expected_tasks=2; fi
+            if [ "$task_counts" != "${expected_tasks}|0" ]; then
+              echo "DAG test ${dag_id} at ${execution_date} contains unsuccessful tasks"
+              docker exec postgres psql -U airflow -d airflow -c "SELECT task_id, state, try_number FROM task_instance WHERE dag_id = '${dag_id}' AND run_id = '${run_id}' ORDER BY task_id;"
+              exit 1
+            fi
+            echo "Verified ${dag_id} test ${execution_date}: DAG run and all task instances succeeded"
+          }
+
           LIVE_TS_1=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
           docker exec airflow-scheduler airflow dags test weather_live_dag "$LIVE_TS_1"
+          assert_dag_test_success weather_live_dag "$LIVE_TS_1"
           sleep 2
           LIVE_TS_2=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
           docker exec airflow-scheduler airflow dags test weather_live_dag "$LIVE_TS_2"
-          docker exec airflow-scheduler airflow dags unpause weather_master_pipeline_dag || true
+          assert_dag_test_success weather_live_dag "$LIVE_TS_2"
+
           for child in weather_ingestion_dag weather_data_quality_dag weather_features_dag weather_scoring_dag; do
-            docker exec airflow-scheduler airflow dags unpause "$child" || true
+            docker exec airflow-scheduler airflow dags unpause "$child"
           done
-          docker exec airflow-scheduler airflow dags trigger weather_master_pipeline_dag
-          MASTER_DONE=0
-          for i in $(seq 1 90); do
-            STATE=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' ORDER BY execution_date DESC LIMIT 1;" | tr -d '[:space:]')
-            if [ "$STATE" = "success" ]; then
-              MASTER_DONE=1
-              echo "Master DAG completed successfully at attempt ${i}"
+          docker exec airflow-scheduler airflow dags unpause weather_master_pipeline_dag
+          MASTER_RUN_ID="ci__${GITHUB_RUN_ID}__${GITHUB_RUN_ATTEMPT}"
+          docker exec airflow-scheduler airflow dags trigger --run-id "$MASTER_RUN_ID" --output json weather_master_pipeline_dag
+
+          MASTER_STARTED=0
+          for i in $(seq 1 60); do
+            MASTER_STATE=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = '${MASTER_RUN_ID}';" | tr -d '[:space:]')
+            if [ "$MASTER_STATE" = "running" ] || [ "$MASTER_STATE" = "success" ]; then
+              MASTER_STARTED=1
               break
-            elif [ "$STATE" = "failed" ]; then
-              echo "Master DAG failed!"
-              docker exec postgres psql -U airflow -d airflow -c "SELECT dag_id, state, execution_date FROM dag_run ORDER BY execution_date DESC LIMIT 10;"
-              exit 1
+            elif [ "$MASTER_STATE" = "failed" ]; then
+              echo "Master DAG run ${MASTER_RUN_ID} failed before starting"
+              break
             fi
-            sleep 4
+            sleep 5
           done
-          if [ "$MASTER_DONE" -ne 1 ]; then
-            echo "Master DAG did not complete within timeout"
+          if [ "$MASTER_STARTED" -ne 1 ]; then
+            echo "Master DAG run ${MASTER_RUN_ID} did not start"
+            docker exec postgres psql -U airflow -d airflow -c "SELECT dag_id, run_id, state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' ORDER BY start_date DESC LIMIT 5;"
             exit 1
           fi
+          docker exec airflow-scheduler airflow dags pause weather_master_pipeline_dag
+
+          diagnose_master_run() {
+            echo "Master DAG run ${MASTER_RUN_ID} diagnostics:"
+            docker exec postgres psql -U airflow -d airflow -c "SELECT task_id, state, try_number, start_date, end_date FROM task_instance WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = '${MASTER_RUN_ID}' ORDER BY start_date NULLS LAST, task_id;"
+            docker exec postgres psql -U airflow -d airflow -c "SELECT dag_id, run_id, state, start_date, end_date FROM dag_run WHERE run_id LIKE '${MASTER_RUN_ID}__%' ORDER BY start_date NULLS LAST;"
+            docker compose logs --tail=150 airflow-scheduler
+          }
+
+          wait_for_master_run() {
+            timeout_seconds="$1"
+            deadline=$((SECONDS + timeout_seconds))
+            while (( SECONDS < deadline )); do
+              state=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = '${MASTER_RUN_ID}';" | tr -d '[:space:]')
+              case "$state" in
+                success)
+                  echo "Master DAG run ${MASTER_RUN_ID} completed successfully"
+                  return 0
+                  ;;
+                failed)
+                  echo "Master DAG run ${MASTER_RUN_ID} failed"
+                  diagnose_master_run
+                  return 1
+                  ;;
+                queued|running)
+                  echo "Master DAG run ${MASTER_RUN_ID} is ${state}; remaining deadline $((deadline - SECONDS))s"
+                  ;;
+                *)
+                  echo "Waiting for master DAG run ${MASTER_RUN_ID} to be registered"
+                  ;;
+              esac
+              sleep 10
+            done
+            echo "Master DAG run ${MASTER_RUN_ID} exceeded its ${timeout_seconds}s execution deadline"
+            diagnose_master_run
+            return 1
+          }
+
+          MASTER_TIMEOUT_SECONDS=$((MASTER_DAG_DEADLINE_MINUTES * 60))
+          wait_for_master_run "$MASTER_TIMEOUT_SECONDS"
+
           EXEC_DATE=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
           docker exec airflow-scheduler airflow dags test weather_forecast_analytics_dag "$EXEC_DATE"
+          assert_dag_test_success weather_forecast_analytics_dag "$EXEC_DATE"
           sudo chmod -R a+rX logs data
           curl -sf http://127.0.0.1:8000/api/v1/readiness | tee readiness.json
           python - <<'PY'
@@ -293,6 +384,7 @@ jobs:
           RUN_MASTER_DAG_TEST: "1"
           BACKEND_URL: http://127.0.0.1:8000
           AIRFLOW_ADMIN_USER: admin
+          MASTER_DAG_RUN_ID: ci__${{ github.run_id }}__${{ github.run_attempt }}
         run: |
           for i in $(seq 1 30); do
             ACTIVE=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT COUNT(*) FROM dag_run WHERE state IN ('queued', 'running');" 2>/dev/null || echo "0")
