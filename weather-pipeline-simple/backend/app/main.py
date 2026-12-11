@@ -6,13 +6,32 @@ import urllib.parse
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 import httpx
 
 from .cache import TTLCache
 from .config import get_settings
-from .db import IST, query_all, query_one, table_exists
+from .db import IST, get_existing_tables, query_all, query_one, table_exists
 
 LOGGER = logging.getLogger(__name__)
+
+REQUIRED_ANALYTICAL_TABLES = (
+    "weather_features_final",
+    "weather_dashboard_latest",
+    "weather_dashboard_top_risk_cities",
+    "city_risk_scores",
+    "city_score_history",
+    "weather_live_readings",
+    "data_quality_reports",
+    "pipeline_kpi_metrics",
+    "pipeline_api_metrics",
+)
+
+OPTIONAL_ANALYTICS_TABLES = (
+    "weather_7d_forecast",
+    "city_pm25_forecasts",
+    "city_environmental_anomalies",
+)
 
 AIRFLOW_DAG_GRAPH = [
     {
@@ -122,12 +141,13 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    def cached(key: str, loader):
+    def cached(key: str, loader, should_cache=None):
         hit = cache.get(key)
         if hit is not None:
             return hit
         data = loader()
-        cache.set(key, data)
+        if should_cache is None or should_cache(data):
+            cache.set(key, data)
         return data
 
     def _annotate_live_freshness(rows):
@@ -155,9 +175,15 @@ def create_app() -> FastAPI:
         return enriched
 
     def _valid_cities():
-        rows = query_all("SELECT DISTINCT city FROM city_risk_scores ORDER BY city")
-        if not rows:
+        rows = (
+            query_all("SELECT DISTINCT city FROM city_risk_scores ORDER BY city")
+            if table_exists("city_risk_scores")
+            else []
+        )
+        if not rows and table_exists("weather_dashboard_latest"):
             rows = query_all("SELECT DISTINCT city FROM weather_dashboard_latest ORDER BY city")
+        if not rows and table_exists("weather_features_final"):
+            rows = query_all("SELECT DISTINCT city FROM weather_features_final ORDER BY city")
         return {r["city"] for r in rows}
 
     def _probe_airflow_health():
@@ -176,30 +202,56 @@ def create_app() -> FastAPI:
             LOGGER.debug("Airflow health probe unreachable: %s", exc)
         return {"reachable": False, "metadatabase": None, "scheduler": None}
 
+    def _probe_table_freshness():
+        present = get_existing_tables(REQUIRED_ANALYTICAL_TABLES + OPTIONAL_ANALYTICS_TABLES)
+        missing_required = [t for t in REQUIRED_ANALYTICAL_TABLES if t not in present]
+        batch_date_sql = (
+            "(SELECT MAX(date) FROM weather_features_final)"
+            if "weather_features_final" in present
+            else "NULL"
+        )
+        live_obs_sql = (
+            "(SELECT MAX(observed_at) FROM weather_live_readings)"
+            if "weather_live_readings" in present
+            else "NULL"
+        )
+        dq_date_sql = (
+            "(SELECT MAX(report_date) FROM data_quality_reports)"
+            if "data_quality_reports" in present
+            else "NULL"
+        )
+        cities_cnt_sql = (
+            "(SELECT COUNT(DISTINCT city) FROM weather_dashboard_latest)"
+            if "weather_dashboard_latest" in present
+            else "0"
+        )
+        freshness_row = query_one(
+            f"""
+            SELECT
+                {batch_date_sql} AS batch_latest_date,
+                {live_obs_sql} AS live_latest_observed_at,
+                {dq_date_sql} AS dq_latest_date,
+                {cities_cnt_sql} AS cities_count
+            """
+        ) or {}
+        return present, missing_required, freshness_row
+
     @app.get("/api/v1/health")
     def health():
-        db_ok = False
-        freshness = {}
         try:
             query_one("SELECT 1 AS ok")
-            db_ok = True
-            freshness_row = query_one(
-                """
-                SELECT
-                    (SELECT MAX(date) FROM weather_features_final) AS batch_latest_date,
-                    (SELECT MAX(observed_at) FROM weather_live_readings) AS live_latest_observed_at,
-                    (SELECT MAX(report_date) FROM data_quality_reports) AS dq_latest_date,
-                    (SELECT COUNT(DISTINCT city) FROM weather_dashboard_latest) AS cities_count
-                """
-            )
-            freshness = freshness_row or {}
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Database health check failed: {exc}") from exc
+            raise HTTPException(status_code=503, detail=f"Database connectivity check failed: {exc}") from exc
+
+        present, missing_required, freshness = _probe_table_freshness()
+        data_ready = len(missing_required) == 0 and int(freshness.get("cities_count") or 0) > 0
 
         return {
-            "status": "ok" if db_ok else "degraded",
-            "database_connected": db_ok,
+            "status": "ok",
+            "database_connected": True,
             "database_role": "read_only_analytics",
+            "data_ready": data_ready,
+            "missing_tables": missing_required,
             "lookback_days": settings.historical_lookback_days,
             "airflow_health": _probe_airflow_health(),
             "links": {
@@ -210,69 +262,162 @@ def create_app() -> FastAPI:
             "checked_at_ist": datetime.now(IST).isoformat(),
         }
 
+    @app.get("/api/v1/readiness")
+    def readiness():
+        try:
+            query_one("SELECT 1 AS ok")
+        except Exception as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ready": False,
+                    "database_connected": False,
+                    "detail": f"Database connectivity check failed: {exc}",
+                    "missing_tables": list(REQUIRED_ANALYTICAL_TABLES),
+                    "empty_tables": [],
+                    "row_counts": {},
+                    "checked_at_ist": datetime.now(IST).isoformat(),
+                },
+            )
+
+        present = get_existing_tables(REQUIRED_ANALYTICAL_TABLES + OPTIONAL_ANALYTICS_TABLES)
+        missing_tables = [t for t in REQUIRED_ANALYTICAL_TABLES if t not in present]
+        row_counts = {}
+        empty_tables = []
+        for tbl in REQUIRED_ANALYTICAL_TABLES:
+            if tbl not in present:
+                row_counts[tbl] = 0
+                continue
+            row = query_one(f"SELECT COUNT(*) AS cnt FROM {tbl}")
+            cnt = int(row["cnt"]) if row and row.get("cnt") is not None else 0
+            row_counts[tbl] = cnt
+            if cnt == 0:
+                empty_tables.append(tbl)
+
+        optional_tables = {}
+        for tbl in OPTIONAL_ANALYTICS_TABLES:
+            if tbl not in present:
+                optional_tables[tbl] = {"exists": False, "rows": 0}
+            else:
+                row = query_one(f"SELECT COUNT(*) AS cnt FROM {tbl}")
+                optional_tables[tbl] = {
+                    "exists": True,
+                    "rows": int(row["cnt"]) if row and row.get("cnt") is not None else 0,
+                }
+
+        ready = len(missing_tables) == 0 and len(empty_tables) == 0
+        payload = {
+            "ready": ready,
+            "database_connected": True,
+            "missing_tables": missing_tables,
+            "empty_tables": empty_tables,
+            "row_counts": row_counts,
+            "optional_tables": optional_tables,
+            "checked_at_ist": datetime.now(IST).isoformat(),
+        }
+        return JSONResponse(status_code=200 if ready else 503, content=payload)
+
     @app.get("/api/v1/overview")
     def overview():
         def _load():
-            snapshots = query_all(
-                """
-                SELECT w.*, l.observed_at AS live_observed_at, l.temperature_2m AS live_temp_c,
-                       l.relative_humidity_2m AS live_humidity_pct, l.apparent_temperature AS live_feels_like_c,
-                       l.precipitation AS live_rain_mm, l.wind_speed_10m AS live_wind_kmh,
-                       l.surface_pressure AS live_pressure_hpa, l.cloud_cover AS live_cloud_cover_pct,
-                       l.wind_gusts_10m AS live_wind_gusts_kmh, l.pm2_5 AS live_pm25, l.pm10 AS live_pm10,
-                       l.us_aqi AS live_us_aqi, l.sync_status, l.is_stale_or_mismatched,
-                       l.weather_observed_at, l.air_quality_observed_at, l.timestamp_diff_minutes
-                FROM weather_dashboard_latest AS w
-                LEFT JOIN LATERAL (
-                    SELECT *
-                    FROM weather_live_readings AS lr
-                    WHERE lr.city = w.city
-                    ORDER BY lr.observed_at DESC
-                    LIMIT 1
-                ) AS l ON TRUE
-                ORDER BY w.risk_score DESC NULLS LAST, w.city
-                """
+            present = get_existing_tables(
+                (
+                    "weather_dashboard_latest",
+                    "weather_live_readings",
+                    "pipeline_kpi_metrics",
+                    "weather_dashboard_top_risk_cities",
+                )
             )
-            for row in snapshots:
-                live_obs = row.get("live_observed_at")
-                if live_obs:
-                    age = round((datetime.now(IST) - datetime.fromisoformat(live_obs)).total_seconds() / 60.0, 1)
+            snapshots = []
+            if "weather_dashboard_latest" in present:
+                if "weather_live_readings" in present:
+                    snapshots = query_all(
+                        """
+                        SELECT w.*, l.observed_at AS live_observed_at, l.temperature_2m AS live_temp_c,
+                               l.relative_humidity_2m AS live_humidity_pct, l.apparent_temperature AS live_feels_like_c,
+                               l.precipitation AS live_rain_mm, l.wind_speed_10m AS live_wind_kmh,
+                               l.surface_pressure AS live_pressure_hpa, l.cloud_cover AS live_cloud_cover_pct,
+                               l.wind_gusts_10m AS live_wind_gusts_kmh, l.pm2_5 AS live_pm25, l.pm10 AS live_pm10,
+                               l.us_aqi AS live_us_aqi, l.sync_status, l.is_stale_or_mismatched,
+                               l.weather_observed_at, l.air_quality_observed_at, l.timestamp_diff_minutes
+                        FROM weather_dashboard_latest AS w
+                        LEFT JOIN LATERAL (
+                            SELECT *
+                            FROM weather_live_readings AS lr
+                            WHERE lr.city = w.city
+                            ORDER BY lr.observed_at DESC
+                            LIMIT 1
+                        ) AS l ON TRUE
+                        ORDER BY w.risk_score DESC NULLS LAST, w.city
+                        """
+                    )
                 else:
-                    age = None
-                row["live_age_minutes"] = age
-                row["live_is_stale"] = age is None or age > 90.0 or bool(row.get("is_stale_or_mismatched"))
+                    snapshots = query_all(
+                        "SELECT * FROM weather_dashboard_latest ORDER BY risk_score DESC NULLS LAST, city"
+                    )
+                for row in snapshots:
+                    live_obs = row.get("live_observed_at")
+                    if live_obs:
+                        age = round((datetime.now(IST) - datetime.fromisoformat(live_obs)).total_seconds() / 60.0, 1)
+                    else:
+                        age = None
+                    row["live_age_minutes"] = age
+                    row["live_is_stale"] = age is None or age > 90.0 or bool(row.get("is_stale_or_mismatched"))
 
-            kpis = query_all(
-                """
-                SELECT kpi_name, actual_value, target_value, unit, source_table, formula, kpi_status, run_date
-                FROM pipeline_kpi_metrics
-                WHERE run_date = (SELECT MAX(run_date) FROM pipeline_kpi_metrics)
-                ORDER BY kpi_name
-                """
+            kpis = (
+                query_all(
+                    """
+                    SELECT kpi_name, actual_value, target_value, unit, source_table, formula, kpi_status, run_date
+                    FROM pipeline_kpi_metrics
+                    WHERE run_date = (SELECT MAX(run_date) FROM pipeline_kpi_metrics)
+                    ORDER BY kpi_name
+                    """
+                )
+                if "pipeline_kpi_metrics" in present
+                else []
             )
-            top_risk = query_all(
-                "SELECT * FROM weather_dashboard_top_risk_cities ORDER BY risk_score DESC NULLS LAST, aqi_max DESC NULLS LAST, city"
+            top_risk = (
+                query_all(
+                    "SELECT * FROM weather_dashboard_top_risk_cities ORDER BY risk_score DESC NULLS LAST, aqi_max DESC NULLS LAST, city"
+                )
+                if "weather_dashboard_top_risk_cities" in present
+                else []
             )
-            risk_dist = query_all(
-                """
-                SELECT risk_category, COUNT(*) AS city_count
-                FROM weather_dashboard_latest
-                GROUP BY risk_category
-                ORDER BY city_count DESC
-                """
+            risk_dist = (
+                query_all(
+                    """
+                    SELECT risk_category, COUNT(*) AS city_count
+                    FROM weather_dashboard_latest
+                    GROUP BY risk_category
+                    ORDER BY city_count DESC
+                    """
+                )
+                if "weather_dashboard_latest" in present
+                else []
             )
-            summary_row = query_one(
-                """
-                SELECT
-                    COUNT(DISTINCT city) AS total_cities,
-                    ROUND(AVG(aqi_max)::numeric, 1) AS avg_max_daily_aqi,
-                    MAX(risk_score) AS highest_risk_score,
-                    ROUND(AVG(temp_mean)::numeric, 1) AS avg_temp_c,
-                    MAX(date) AS latest_batch_date
-                FROM weather_dashboard_latest
-                """
+            summary_row = (
+                query_one(
+                    """
+                    SELECT
+                        COUNT(DISTINCT city) AS total_cities,
+                        ROUND(AVG(aqi_max)::numeric, 1) AS avg_max_daily_aqi,
+                        MAX(risk_score) AS highest_risk_score,
+                        ROUND(AVG(temp_mean)::numeric, 1) AS avg_temp_c,
+                        MAX(date) AS latest_batch_date
+                    FROM weather_dashboard_latest
+                    """
+                )
+                if "weather_dashboard_latest" in present
+                else {
+                    "total_cities": 0,
+                    "avg_max_daily_aqi": None,
+                    "highest_risk_score": None,
+                    "avg_temp_c": None,
+                    "latest_batch_date": None,
+                }
             )
             return {
+                "data_ready": len(snapshots) > 0,
                 "summary": summary_row or {},
                 "kpis": kpis,
                 "cities": snapshots,
@@ -282,7 +427,7 @@ def create_app() -> FastAPI:
                 "generated_at_ist": datetime.now(IST).isoformat(),
             }
 
-        return cached("overview", _load)
+        return cached("overview", _load, should_cache=lambda d: bool(d.get("data_ready")))
 
     @app.get("/api/v1/weather/live")
     def live_weather(
@@ -296,6 +441,15 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=404, detail=f"Unknown city '{city}'")
             city_filter = "AND city = :city"
             params["city"] = city
+
+        if not table_exists("weather_live_readings"):
+            return {
+                "latest": [],
+                "series_24h": [],
+                "polling_interval_minutes": 15,
+                "mode": "micro_batch_polling",
+                "include_stale": include_stale,
+            }
 
         stale_clause = "" if include_stale else "AND NOT is_stale_or_mismatched"
         latest_per_city = query_all(
@@ -344,40 +498,55 @@ def create_app() -> FastAPI:
             city_clause = "AND city = :city"
             params["city"] = city
 
-        latest = query_all(
-            f"""
-            SELECT city, date, aqi_max, aqi_category, pm25_mean, pm10_mean, no2_mean, ozone_max,
-                   co_mean, so2_mean, dust_max, uv_index_max, pm25_7d_avg, pm25_prev_7d_avg,
-                   pm25_rising_flag, pm25_dod_change, pm25_wow_change, data_completeness_pct,
-                   risk_score, risk_category, score_status
-            FROM weather_dashboard_latest
-            WHERE 1=1 {city_clause}
-            ORDER BY aqi_max DESC NULLS LAST, city
-            """,
-            params,
+        present = get_existing_tables(
+            ("weather_dashboard_latest", "weather_features_final", "weather_live_readings")
         )
-        trend = query_all(
-            f"""
-            SELECT date, city, aqi_max, pm25_mean, pm10_mean, no2_mean, ozone_max,
-                   co_mean, so2_mean, dust_max, uv_index_max, aqi_category
-            FROM weather_features_final
-            WHERE date >= (SELECT MAX(date) FROM weather_features_final) - (:days - 1) * INTERVAL '1 day'
-              {city_clause}
-            ORDER BY date ASC, city ASC
-            """,
-            params,
-        )
-        live_aq = _annotate_live_freshness(
+        latest = (
             query_all(
                 f"""
-                SELECT DISTINCT ON (city) city, observed_at, weather_observed_at, air_quality_observed_at,
-                       timestamp_diff_minutes, sync_status, is_stale_or_mismatched, pm2_5, pm10, us_aqi
-                FROM weather_live_readings
+                SELECT city, date, aqi_max, aqi_category, pm25_mean, pm10_mean, no2_mean, ozone_max,
+                       co_mean, so2_mean, dust_max, uv_index_max, pm25_7d_avg, pm25_prev_7d_avg,
+                       pm25_rising_flag, pm25_dod_change, pm25_wow_change, data_completeness_pct,
+                       risk_score, risk_category, score_status
+                FROM weather_dashboard_latest
                 WHERE 1=1 {city_clause}
-                ORDER BY city, observed_at DESC
+                ORDER BY aqi_max DESC NULLS LAST, city
                 """,
                 params,
             )
+            if "weather_dashboard_latest" in present
+            else []
+        )
+        trend = (
+            query_all(
+                f"""
+                SELECT date, city, aqi_max, pm25_mean, pm10_mean, no2_mean, ozone_max,
+                       co_mean, so2_mean, dust_max, uv_index_max, aqi_category
+                FROM weather_features_final
+                WHERE date >= (SELECT MAX(date) FROM weather_features_final) - (:days - 1) * INTERVAL '1 day'
+                  {city_clause}
+                ORDER BY date ASC, city ASC
+                """,
+                params,
+            )
+            if "weather_features_final" in present
+            else []
+        )
+        live_aq = (
+            _annotate_live_freshness(
+                query_all(
+                    f"""
+                    SELECT DISTINCT ON (city) city, observed_at, weather_observed_at, air_quality_observed_at,
+                           timestamp_diff_minutes, sync_status, is_stale_or_mismatched, pm2_5, pm10, us_aqi
+                    FROM weather_live_readings
+                    WHERE 1=1 {city_clause}
+                    ORDER BY city, observed_at DESC
+                    """,
+                    params,
+                )
+            )
+            if "weather_live_readings" in present
+            else []
         )
         return {
             "latest": latest,
@@ -395,10 +564,12 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/cities")
     def list_cities():
-        return cached(
-            "cities_list",
-            lambda: {
-                "cities": query_all(
+        def _load():
+            present = get_existing_tables(
+                ("city_risk_scores", "weather_dashboard_latest", "weather_live_readings")
+            )
+            if "city_risk_scores" in present and "weather_dashboard_latest" in present:
+                cities = query_all(
                     """
                     SELECT s.city, s.latitude, s.longitude, s.risk_score, s.risk_category,
                            s.score_status, s.score_confidence, s.data_completeness_pct, s.contributing_factors,
@@ -409,8 +580,16 @@ def create_app() -> FastAPI:
                     LEFT JOIN weather_dashboard_latest AS d USING (city)
                     ORDER BY s.risk_score DESC NULLS LAST, s.city
                     """
-                ),
-                "live": _annotate_live_freshness(
+                )
+            elif "weather_dashboard_latest" in present:
+                cities = query_all(
+                    "SELECT * FROM weather_dashboard_latest ORDER BY risk_score DESC NULLS LAST, city"
+                )
+            else:
+                cities = []
+
+            live = (
+                _annotate_live_freshness(
                     query_all(
                         """
                         SELECT DISTINCT ON (city) *
@@ -418,45 +597,75 @@ def create_app() -> FastAPI:
                         ORDER BY city, observed_at DESC
                         """
                     )
-                ),
-            },
-        )
+                )
+                if "weather_live_readings" in present
+                else []
+            )
+            return {"cities": cities, "live": live}
+
+        return cached("cities_list", _load, should_cache=lambda d: len(d.get("cities", [])) > 0)
 
     @app.get("/api/v1/cities/{city_name}")
     def city_detail(city_name: str):
         if city_name not in _valid_cities():
             raise HTTPException(status_code=404, detail=f"City '{city_name}' not found")
 
-        snapshot = query_one(
-            "SELECT * FROM weather_dashboard_latest WHERE city = :city",
-            {"city": city_name},
+        present = get_existing_tables(
+            (
+                "weather_dashboard_latest",
+                "city_risk_scores",
+                "weather_live_readings",
+                "weather_features_final",
+                "city_score_history",
+                "weather_7d_forecast",
+                "city_pm25_forecasts",
+                "city_environmental_anomalies",
+            )
         )
-        risk = query_one(
-            "SELECT * FROM city_risk_scores WHERE city = :city",
-            {"city": city_name},
+        snapshot = (
+            query_one("SELECT * FROM weather_dashboard_latest WHERE city = :city", {"city": city_name})
+            if "weather_dashboard_latest" in present
+            else None
         )
-        live = query_all(
-            """
-            SELECT *
-            FROM weather_live_readings
-            WHERE city = :city
-            ORDER BY observed_at DESC
-            LIMIT 24
-            """,
-            {"city": city_name},
+        risk = (
+            query_one("SELECT * FROM city_risk_scores WHERE city = :city", {"city": city_name})
+            if "city_risk_scores" in present
+            else None
         )
-        history = query_all(
-            """
-            SELECT f.*, h.risk_score, h.risk_category, h.score_status, h.score_confidence
-            FROM weather_features_final AS f
-            LEFT JOIN city_score_history AS h
-              ON f.date = h.observation_date AND f.city = h.city
-            WHERE f.city = :city
-            ORDER BY f.date DESC
-            LIMIT 30
-            """,
-            {"city": city_name},
+        live = (
+            query_all(
+                """
+                SELECT *
+                FROM weather_live_readings
+                WHERE city = :city
+                ORDER BY observed_at DESC
+                LIMIT 24
+                """,
+                {"city": city_name},
+            )
+            if "weather_live_readings" in present
+            else []
         )
+        if "weather_features_final" in present and "city_score_history" in present:
+            history = query_all(
+                """
+                SELECT f.*, h.risk_score, h.risk_category, h.score_status, h.score_confidence
+                FROM weather_features_final AS f
+                LEFT JOIN city_score_history AS h
+                  ON f.date = h.observation_date AND f.city = h.city
+                WHERE f.city = :city
+                ORDER BY f.date DESC
+                LIMIT 30
+                """,
+                {"city": city_name},
+            )
+        elif "weather_features_final" in present:
+            history = query_all(
+                "SELECT * FROM weather_features_final WHERE city = :city ORDER BY date DESC LIMIT 30",
+                {"city": city_name},
+            )
+        else:
+            history = []
         forecast_7d = (
             query_all(
                 """
@@ -467,7 +676,7 @@ def create_app() -> FastAPI:
                 """,
                 {"city": city_name},
             )
-            if table_exists("weather_7d_forecast")
+            if "weather_7d_forecast" in present
             else []
         )
         pm25_forecast = (
@@ -481,7 +690,7 @@ def create_app() -> FastAPI:
                 """,
                 {"city": city_name},
             )
-            if table_exists("city_pm25_forecasts")
+            if "city_pm25_forecasts" in present
             else None
         )
         anomalies = (
@@ -495,7 +704,7 @@ def create_app() -> FastAPI:
                 """,
                 {"city": city_name},
             )
-            if table_exists("city_environmental_anomalies")
+            if "city_environmental_anomalies" in present
             else []
         )
         return {
@@ -517,6 +726,14 @@ def create_app() -> FastAPI:
         requested = [c.strip() for c in cities.split(",") if c.strip()]
         valid = _valid_cities()
         selected = [c for c in requested if c in valid]
+        if not valid:
+            return {
+                "selected_cities": [],
+                "available_cities": [],
+                "days": days,
+                "snapshots": [],
+                "series": [],
+            }
         if not selected:
             raise HTTPException(status_code=400, detail="Provide at least one valid city in ?cities=...")
         if len(selected) > 8:
@@ -526,27 +743,35 @@ def create_app() -> FastAPI:
         params = {f"c{i}": name for i, name in enumerate(selected)}
         params["days"] = days
 
-        snapshots = query_all(
-            f"""
-            SELECT city, date, temp_mean, temp_max, temp_min, apparent_temp_max, humidity_mean,
-                   rain_sum_mm, wind_max_kmh, pressure_mean_hpa, cloud_cover_mean_pct,
-                   pm25_mean, pm10_mean, no2_mean, ozone_max, co_mean, so2_mean, dust_max, uv_index_max,
-                   aqi_max, aqi_category, risk_score, risk_category, score_status, data_completeness_pct
-            FROM weather_dashboard_latest
-            WHERE city IN ({placeholders})
-            ORDER BY risk_score DESC NULLS LAST, city
-            """,
-            params,
+        snapshots = (
+            query_all(
+                f"""
+                SELECT city, date, temp_mean, temp_max, temp_min, apparent_temp_max, humidity_mean,
+                       rain_sum_mm, wind_max_kmh, pressure_mean_hpa, cloud_cover_mean_pct,
+                       pm25_mean, pm10_mean, no2_mean, ozone_max, co_mean, so2_mean, dust_max, uv_index_max,
+                       aqi_max, aqi_category, risk_score, risk_category, score_status, data_completeness_pct
+                FROM weather_dashboard_latest
+                WHERE city IN ({placeholders})
+                ORDER BY risk_score DESC NULLS LAST, city
+                """,
+                params,
+            )
+            if table_exists("weather_dashboard_latest")
+            else []
         )
-        series = query_all(
-            f"""
-            SELECT date, city, temp_mean, pm25_mean, pm10_mean, aqi_max, humidity_mean, rain_sum_mm, wind_max_kmh
-            FROM weather_features_final
-            WHERE city IN ({placeholders})
-              AND date >= (SELECT MAX(date) FROM weather_features_final) - (:days - 1) * INTERVAL '1 day'
-            ORDER BY date ASC, city ASC
-            """,
-            params,
+        series = (
+            query_all(
+                f"""
+                SELECT date, city, temp_mean, pm25_mean, pm10_mean, aqi_max, humidity_mean, rain_sum_mm, wind_max_kmh
+                FROM weather_features_final
+                WHERE city IN ({placeholders})
+                  AND date >= (SELECT MAX(date) FROM weather_features_final) - (:days - 1) * INTERVAL '1 day'
+                ORDER BY date ASC, city ASC
+                """,
+                params,
+            )
+            if table_exists("weather_features_final")
+            else []
         )
         return {
             "selected_cities": selected,
@@ -586,27 +811,52 @@ def create_app() -> FastAPI:
             filters.append("f.date <= :end_date")
             params["end_date"] = end_date
 
+        present = get_existing_tables(("weather_features_final", "city_score_history"))
+        if "weather_features_final" not in present:
+            return {
+                "total": 0,
+                "limit": limit,
+                "offset": offset,
+                "date_bounds": {"min_date": None, "max_date": None},
+                "rows": [],
+            }
+
         where_sql = " AND ".join(filters)
         total_row = query_one(
             f"SELECT COUNT(*) AS total FROM weather_features_final AS f WHERE {where_sql}",
             params,
         )
-        rows = query_all(
-            f"""
-            SELECT f.date, f.city, f.temp_mean, f.temp_max, f.temp_min, f.apparent_temp_max,
-                   f.humidity_mean, f.rain_sum_mm, f.wind_max_kmh, f.pm25_mean, f.pm10_mean,
-                   f.no2_mean, f.ozone_max, f.aqi_max, f.aqi_category, f.pm25_7d_avg,
-                   f.pm25_prev_7d_avg, f.data_completeness_pct, f.temp_dod_change, f.pm25_dod_change,
-                   h.risk_score, h.risk_category, h.score_status
-            FROM weather_features_final AS f
-            LEFT JOIN city_score_history AS h
-              ON f.date = h.observation_date AND f.city = h.city
-            WHERE {where_sql}
-            ORDER BY f.date ASC, f.city ASC
-            LIMIT :limit OFFSET :offset
-            """,
-            params,
-        )
+        if "city_score_history" in present:
+            rows = query_all(
+                f"""
+                SELECT f.date, f.city, f.temp_mean, f.temp_max, f.temp_min, f.apparent_temp_max,
+                       f.humidity_mean, f.rain_sum_mm, f.wind_max_kmh, f.pm25_mean, f.pm10_mean,
+                       f.no2_mean, f.ozone_max, f.aqi_max, f.aqi_category, f.pm25_7d_avg,
+                       f.pm25_prev_7d_avg, f.data_completeness_pct, f.temp_dod_change, f.pm25_dod_change,
+                       h.risk_score, h.risk_category, h.score_status
+                FROM weather_features_final AS f
+                LEFT JOIN city_score_history AS h
+                  ON f.date = h.observation_date AND f.city = h.city
+                WHERE {where_sql}
+                ORDER BY f.date ASC, f.city ASC
+                LIMIT :limit OFFSET :offset
+                """,
+                params,
+            )
+        else:
+            rows = query_all(
+                f"""
+                SELECT f.date, f.city, f.temp_mean, f.temp_max, f.temp_min, f.apparent_temp_max,
+                       f.humidity_mean, f.rain_sum_mm, f.wind_max_kmh, f.pm25_mean, f.pm10_mean,
+                       f.no2_mean, f.ozone_max, f.aqi_max, f.aqi_category, f.pm25_7d_avg,
+                       f.pm25_prev_7d_avg, f.data_completeness_pct, f.temp_dod_change, f.pm25_dod_change
+                FROM weather_features_final AS f
+                WHERE {where_sql}
+                ORDER BY f.date ASC, f.city ASC
+                LIMIT :limit OFFSET :offset
+                """,
+                params,
+            )
         bounds = query_one(
             "SELECT MIN(date) AS min_date, MAX(date) AS max_date FROM weather_features_final"
         )
@@ -635,40 +885,55 @@ def create_app() -> FastAPI:
             clauses.append("risk_category = :risk_category")
             params["risk_category"] = risk_category
 
+        present = get_existing_tables(
+            ("city_risk_scores", "city_score_history", "weather_features_final")
+        )
         where_sql = " AND ".join(clauses)
-        scores = query_all(
-            f"""
-            SELECT *
-            FROM city_risk_scores
-            WHERE {where_sql}
-            ORDER BY risk_score DESC NULLS LAST, aqi_max DESC NULLS LAST, city
-            """,
-            params,
+        scores = (
+            query_all(
+                f"""
+                SELECT *
+                FROM city_risk_scores
+                WHERE {where_sql}
+                ORDER BY risk_score DESC NULLS LAST, aqi_max DESC NULLS LAST, city
+                """,
+                params,
+            )
+            if "city_risk_scores" in present
+            else []
         )
-        history = query_all(
-            f"""
-            SELECT observation_date, city, risk_score, risk_category, score_status,
-                   score_confidence, data_completeness_pct,
-                   aqi_points, pm25_trend_points, heat_points, rain_points, humidity_points
-            FROM city_score_history
-            WHERE observation_date >= (SELECT MAX(observation_date) FROM city_score_history) - (:days - 1) * INTERVAL '1 day'
-              AND {where_sql}
-            ORDER BY observation_date ASC, city ASC
-            """,
-            params,
+        history = (
+            query_all(
+                f"""
+                SELECT observation_date, city, risk_score, risk_category, score_status,
+                       score_confidence, data_completeness_pct,
+                       aqi_points, pm25_trend_points, heat_points, rain_points, humidity_points
+                FROM city_score_history
+                WHERE observation_date >= (SELECT MAX(observation_date) FROM city_score_history) - (:days - 1) * INTERVAL '1 day'
+                  AND {where_sql}
+                ORDER BY observation_date ASC, city ASC
+                """,
+                params,
+            )
+            if "city_score_history" in present
+            else []
         )
-        weekly_heatmap = query_all(
-            f"""
-            SELECT city, TO_CHAR(date, 'IYYY-"W"IW') AS iso_week,
-                   MIN(date) AS week_start,
-                   ROUND(AVG(aqi_max)::numeric, 1) AS avg_max_us_aqi,
-                   ROUND(AVG(pm25_mean)::numeric, 1) AS avg_pm25
-            FROM weather_features_final
-            WHERE 1=1 {"AND city = :city" if city else ""}
-            GROUP BY city, iso_week
-            ORDER BY week_start ASC, city ASC
-            """,
-            params,
+        weekly_heatmap = (
+            query_all(
+                f"""
+                SELECT city, TO_CHAR(date, 'IYYY-"W"IW') AS iso_week,
+                       MIN(date) AS week_start,
+                       ROUND(AVG(aqi_max)::numeric, 1) AS avg_max_us_aqi,
+                       ROUND(AVG(pm25_mean)::numeric, 1) AS avg_pm25
+                FROM weather_features_final
+                WHERE 1=1 {"AND city = :city" if city else ""}
+                GROUP BY city, iso_week
+                ORDER BY week_start ASC, city ASC
+                """,
+                params,
+            )
+            if "weather_features_final" in present
+            else []
         )
         return {
             "latest_scores": scores,
@@ -762,32 +1027,47 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/quality")
     def data_quality_and_kpis():
-        kpis = query_all(
-            """
-            SELECT run_date, kpi_name, actual_value, target_value, unit, source_table, formula, kpi_status
-            FROM pipeline_kpi_metrics
-            WHERE run_date = (SELECT MAX(run_date) FROM pipeline_kpi_metrics)
-            ORDER BY kpi_name
-            """
+        present = get_existing_tables(
+            ("pipeline_kpi_metrics", "data_quality_reports", "pipeline_api_metrics")
         )
-        dq_reports = query_all(
-            """
-            SELECT *
-            FROM data_quality_reports
-            WHERE report_date = (SELECT MAX(report_date) FROM data_quality_reports)
-            ORDER BY dataset_name, city
-            """
+        kpis = (
+            query_all(
+                """
+                SELECT run_date, kpi_name, actual_value, target_value, unit, source_table, formula, kpi_status
+                FROM pipeline_kpi_metrics
+                WHERE run_date = (SELECT MAX(run_date) FROM pipeline_kpi_metrics)
+                ORDER BY kpi_name
+                """
+            )
+            if "pipeline_kpi_metrics" in present
+            else []
         )
-        api_metrics = query_all(
-            """
-            SELECT recorded_at, dag_id, task_id, dataset_name, mode, http_status,
-                   http_success, parse_success, validation_success, db_ingestion_success,
-                   processing_status, success, duration_ms, records_fetched,
-                   duplicates_detected, error_reason
-            FROM pipeline_api_metrics
-            ORDER BY recorded_at DESC
-            LIMIT 40
-            """
+        dq_reports = (
+            query_all(
+                """
+                SELECT *
+                FROM data_quality_reports
+                WHERE report_date = (SELECT MAX(report_date) FROM data_quality_reports)
+                ORDER BY dataset_name, city
+                """
+            )
+            if "data_quality_reports" in present
+            else []
+        )
+        api_metrics = (
+            query_all(
+                """
+                SELECT recorded_at, dag_id, task_id, dataset_name, mode, http_status,
+                       http_success, parse_success, validation_success, db_ingestion_success,
+                       processing_status, success, duration_ms, records_fetched,
+                       duplicates_detected, error_reason
+                FROM pipeline_api_metrics
+                ORDER BY recorded_at DESC
+                LIMIT 40
+                """
+            )
+            if "pipeline_api_metrics" in present
+            else []
         )
         return {
             "kpis": kpis,

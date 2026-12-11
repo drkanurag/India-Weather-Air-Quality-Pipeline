@@ -13,7 +13,7 @@ import {
 } from "recharts";
 import { AlertTriangle, Clock, RefreshCw, Wind } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { ErrorState, LoadingGrid } from "@/components/KpiCard";
+import { EmptyNotice, ErrorState, LoadingGrid } from "@/components/KpiCard";
 import {
   AnimatedWeatherIcon,
   inferWeatherCondition,
@@ -121,8 +121,11 @@ export default function LiveWeatherPage() {
 
       {error ? <ErrorState message={error} onRetry={load} /> : null}
       {!data && !error ? <LoadingGrid cards={4} /> : null}
+      {data && data.latest.length === 0 ? (
+        <EmptyNotice message="No live weather telemetry recorded yet. Trigger weather_live_dag or wait for the 15-minute micro-batch schedule." />
+      ) : null}
 
-      {data ? (
+      {data && data.latest.length > 0 ? (
         <>
           <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
             {data.latest.map((item) => {

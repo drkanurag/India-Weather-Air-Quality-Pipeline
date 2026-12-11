@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { Activity, AlertTriangle, CheckCircle2, XCircle } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { ErrorState, KpiCard, LoadingGrid } from "@/components/KpiCard";
+import { EmptyNotice, ErrorState, KpiCard, LoadingGrid } from "@/components/KpiCard";
 import { fetchApi, formatIstTimestamp, formatNumber } from "@/lib/api";
 import type { KpiMetric } from "@/lib/types";
 
@@ -74,8 +74,11 @@ export default function QualityPage() {
     >
       {error ? <ErrorState message={error} onRetry={load} /> : null}
       {!data && !error ? <LoadingGrid cards={4} /> : null}
+      {data && data.kpis.length === 0 && data.data_quality_reports.length === 0 ? (
+        <EmptyNotice message="No KPI or data-quality reports recorded yet. Execute weather_master_pipeline_dag in Airflow to populate quality & KPI telemetry." />
+      ) : null}
 
-      {data ? (
+      {data && (data.kpis.length > 0 || data.data_quality_reports.length > 0) ? (
         <>
           <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
             {data.kpis.map((kpi) => (

@@ -13,7 +13,7 @@ import {
 } from "recharts";
 import { History } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { ErrorState, LoadingGrid } from "@/components/KpiCard";
+import { EmptyNotice, ErrorState, LoadingGrid } from "@/components/KpiCard";
 import { fetchApi, formatNumber } from "@/lib/api";
 import type { CitySnapshot } from "@/lib/types";
 
@@ -103,15 +103,20 @@ export default function HistoryPage() {
         {data?.date_bounds ? (
           <div className="ml-auto text-xs text-[var(--text-muted)] flex items-center gap-1.5">
             <History className="w-4 h-4 text-[#38BDF8]" />
-            Archive range: {data.date_bounds.min_date} to {data.date_bounds.max_date} ({data.total} rows)
+            {data.date_bounds.min_date
+              ? `Archive range: ${data.date_bounds.min_date} to ${data.date_bounds.max_date} (${data.total} rows)`
+              : "Archive range: Pending initial batch (0 rows)"}
           </div>
         ) : null}
       </section>
 
       {error ? <ErrorState message={error} onRetry={load} /> : null}
       {!data && !error ? <LoadingGrid cards={4} /> : null}
+      {data && data.rows.length === 0 ? (
+        <EmptyNotice message="No historical rows match the selected filters or initial Airflow batch has not completed yet." />
+      ) : null}
 
-      {data ? (
+      {data && data.rows.length > 0 ? (
         <>
           <section className="glass-card p-6 space-y-4">
             <h3 className="text-base font-bold">

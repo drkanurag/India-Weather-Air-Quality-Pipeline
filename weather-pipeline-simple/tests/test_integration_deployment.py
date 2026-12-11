@@ -201,8 +201,16 @@ class LiveDeploymentIntegrationTests(unittest.TestCase):
         health = _local_open(f"{backend_url}/api/v1/health")
         self.assertEqual(health["status"], "ok")
         self.assertTrue(health["database_connected"])
+        self.assertTrue(health["data_ready"], f"Expected data_ready=True after DAG run: {health}")
+        self.assertEqual(health["missing_tables"], [])
         self.assertEqual(health["database_role"], "read_only_analytics")
         self.assertNotIn(self.ro_pass, json.dumps(health))
+
+        readiness = _local_open(f"{backend_url}/api/v1/readiness")
+        self.assertTrue(readiness["ready"], f"Analytical readiness check failed: {readiness}")
+        self.assertTrue(readiness["database_connected"])
+        self.assertEqual(readiness["missing_tables"], [])
+        self.assertEqual(readiness["empty_tables"], [])
 
         for route in (
             "/api/v1/overview",

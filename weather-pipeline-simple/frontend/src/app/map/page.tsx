@@ -5,7 +5,7 @@ import Link from "next/link";
 import { MapPin, Sparkles } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { DynamicIndiaMap } from "@/components/DynamicMapWrapper";
-import { ErrorState, LoadingGrid } from "@/components/KpiCard";
+import { EmptyNotice, ErrorState, LoadingGrid } from "@/components/KpiCard";
 import { AqiGauge, RiskMeter } from "@/components/WeatherAnimations";
 import { fetchApi, formatIstTimestamp, formatNumber, getAqiColor, getRiskColor } from "@/lib/api";
 import type { CitySnapshot, Pm25Forecast } from "@/lib/types";
@@ -64,6 +64,9 @@ export default function MapPage() {
     >
       {error ? <ErrorState message={error} onRetry={loadCities} /> : null}
       {loading ? <LoadingGrid cards={4} /> : null}
+      {!loading && !error && cities.length === 0 ? (
+        <EmptyNotice message="No city coordinates or risk markers loaded yet. Trigger weather_master_pipeline_dag to populate PostgreSQL tables." />
+      ) : null}
 
       {!loading && cities.length > 0 ? (
         <section className="grid grid-cols-1 xl:grid-cols-12 gap-6">

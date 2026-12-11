@@ -68,3 +68,20 @@ def table_exists(table_name):
         {"table_name": table_name},
     )
     return bool(row and row.get("exists_flag"))
+
+
+def get_existing_tables(table_names):
+    names = sorted({str(t) for t in table_names if t})
+    if not names:
+        return set()
+    placeholders = ", ".join(f":t{i}" for i in range(len(names)))
+    params = {f"t{i}": name for i, name in enumerate(names)}
+    rows = query_all(
+        f"""
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name IN ({placeholders})
+        """,
+        params,
+    )
+    return {r["table_name"] for r in rows}

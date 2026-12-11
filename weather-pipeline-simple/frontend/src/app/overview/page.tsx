@@ -17,7 +17,7 @@ import {
 } from "recharts";
 import { Activity, CloudRain, ShieldAlert, Thermometer, Wind } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { ErrorState, KpiCard, LoadingGrid } from "@/components/KpiCard";
+import { EmptyNotice, ErrorState, KpiCard, LoadingGrid } from "@/components/KpiCard";
 import {
   AnimatedCounter,
   AnimatedWeatherIcon,
@@ -109,6 +109,9 @@ export default function OverviewPage() {
     >
       {error ? <ErrorState message={error} onRetry={loadOverview} /> : null}
       {!overview && !error ? <LoadingGrid cards={4} /> : null}
+      {overview && !active ? (
+        <EmptyNotice message="PostgreSQL is connected, but no complete daily snapshots exist yet. Run weather_master_pipeline_dag in Airflow to populate overview analytics." />
+      ) : null}
 
       {overview && active ? (
         <>

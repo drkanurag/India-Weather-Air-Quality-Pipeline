@@ -15,7 +15,7 @@ import {
 } from "recharts";
 import { AlertCircle, ShieldAlert } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { ErrorState, LoadingGrid } from "@/components/KpiCard";
+import { EmptyNotice, ErrorState, LoadingGrid } from "@/components/KpiCard";
 import { RiskMeter } from "@/components/WeatherAnimations";
 import { CITY_PALETTE, fetchApi, getRiskColor } from "@/lib/api";
 import type { RiskScoreRecord } from "@/lib/types";
@@ -31,7 +31,8 @@ interface WeeklyHeatCell {
 interface RiskResponse {
   latest_scores: RiskScoreRecord[];
   history: {
-    score_date: string;
+    observation_date?: string;
+    score_date?: string;
     city: string;
     risk_score: number | null;
     risk_category: string;
@@ -77,8 +78,10 @@ export default function RiskAnalysisPage() {
     if (!data?.history) return [];
     const byDate = new Map<string, Record<string, string | number | null>>();
     data.history.forEach((r) => {
-      if (!byDate.has(r.score_date)) byDate.set(r.score_date, { score_date: r.score_date });
-      byDate.get(r.score_date)![r.city] = r.risk_score;
+      const dt = r.observation_date || r.score_date || "";
+      if (!dt) return;
+      if (!byDate.has(dt)) byDate.set(dt, { score_date: dt });
+      byDate.get(dt)![r.city] = r.risk_score;
     });
     return Array.from(byDate.values());
   }, [data]);
@@ -122,8 +125,11 @@ export default function RiskAnalysisPage() {
 
       {error ? <ErrorState message={error} onRetry={load} /> : null}
       {!data && !error ? <LoadingGrid cards={4} /> : null}
+      {data && data.latest_scores.length === 0 ? (
+        <EmptyNotice message="No city risk scores computed yet. Execute weather_master_pipeline_dag in Airflow to generate risk scores and historical scores." />
+      ) : null}
 
-      {data ? (
+      {data && data.latest_scores.length > 0 ? (
         <>
           <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
             {data.latest_scores.map((item) => (

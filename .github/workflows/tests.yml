@@ -191,8 +191,26 @@ jobs:
           curl -sf http://127.0.0.1:8081/health
           curl -sf http://127.0.0.1:3000/api/health
           curl -sf http://127.0.0.1:8000/api/v1/health
+          python - <<'PY'
+          import json, urllib.error, urllib.request
+          health = json.loads(urllib.request.urlopen("http://127.0.0.1:8000/api/v1/health", timeout=10).read().decode())
+          assert health["status"] == "ok" and health["database_connected"] is True, health
+          assert health["data_ready"] is False and len(health["missing_tables"]) > 0, health
+          try:
+              urllib.request.urlopen("http://127.0.0.1:8000/api/v1/readiness", timeout=10)
+              raise AssertionError("Expected HTTP 503 from /api/v1/readiness on empty database before DAG execution")
+          except urllib.error.HTTPError as exc:
+              assert exc.code == 503, f"Expected 503 from readiness, got {exc.code}"
+              body = json.loads(exc.read().decode())
+              assert body["ready"] is False and body["database_connected"] is True, body
+          ov = json.loads(urllib.request.urlopen("http://127.0.0.1:8000/api/v1/overview", timeout=10).read().decode())
+          assert ov["data_ready"] is False and ov["cities"] == [], ov
+          fe_status = urllib.request.urlopen("http://127.0.0.1:3001", timeout=10).status
+          assert fe_status == 200, fe_status
+          print("Pre-pipeline check passed: backend health=200, analytical readiness=503, frontend=200")
+          PY
 
-      - name: Execute Master DAG trigger chain, live/analytics DAGs, and provision Metabase
+      - name: Execute Master DAG trigger chain, live/analytics DAGs, and verify data readiness
         run: |
           LIVE_TS_1=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
           docker exec airflow-scheduler airflow dags test weather_live_dag "$LIVE_TS_1"
@@ -225,6 +243,15 @@ jobs:
           EXEC_DATE=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
           docker exec airflow-scheduler airflow dags test weather_forecast_analytics_dag "$EXEC_DATE"
           sudo chmod -R a+rX logs data
+          curl -sf http://127.0.0.1:8000/api/v1/readiness | tee readiness.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          r = json.loads(Path("readiness.json").read_text())
+          assert r["ready"] is True and not r["missing_tables"] and not r["empty_tables"], r
+          Path("readiness.json").unlink(missing_ok=True)
+          print("Post-pipeline analytical readiness verified (HTTP 200, all tables populated)")
+          PY
           python - <<'PY'
           import json, os, urllib.request
           from pathlib import Path

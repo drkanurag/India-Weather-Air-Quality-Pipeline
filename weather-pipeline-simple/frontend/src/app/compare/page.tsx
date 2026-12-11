@@ -15,7 +15,7 @@ import {
 } from "recharts";
 import { Scale } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { ErrorState, LoadingGrid } from "@/components/KpiCard";
+import { EmptyNotice, ErrorState, LoadingGrid } from "@/components/KpiCard";
 import { CITY_PALETTE, fetchApi, formatNumber, getRiskColor } from "@/lib/api";
 import type { CitySnapshot } from "@/lib/types";
 
@@ -130,8 +130,11 @@ export default function ComparePage() {
 
       {error ? <ErrorState message={error} onRetry={load} /> : null}
       {!data && !error ? <LoadingGrid cards={4} /> : null}
+      {data && data.snapshots.length === 0 ? (
+        <EmptyNotice message="No city comparison snapshots exist yet. Trigger weather_master_pipeline_dag in Airflow first." />
+      ) : null}
 
-      {data ? (
+      {data && data.snapshots.length > 0 ? (
         <>
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="glass-card p-6 space-y-4">

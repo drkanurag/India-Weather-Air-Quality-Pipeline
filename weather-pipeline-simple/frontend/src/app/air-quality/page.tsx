@@ -18,7 +18,7 @@ import {
 } from "recharts";
 import { Info, Wind } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { ErrorState, LoadingGrid } from "@/components/KpiCard";
+import { EmptyNotice, ErrorState, LoadingGrid } from "@/components/KpiCard";
 import { AqiGauge } from "@/components/WeatherAnimations";
 import { CITY_PALETTE, fetchApi, formatNumber, getAqiColor } from "@/lib/api";
 import type { CitySnapshot } from "@/lib/types";
@@ -116,8 +116,11 @@ export default function AirQualityPage() {
     >
       {error ? <ErrorState message={error} onRetry={load} /> : null}
       {!data && !error ? <LoadingGrid cards={4} /> : null}
+      {data && data.latest.length === 0 ? (
+        <EmptyNotice message="No daily air-quality summaries available yet. Execute weather_master_pipeline_dag in Airflow to compute US AQI & pollutant tables." />
+      ) : null}
 
-      {data ? (
+      {data && data.latest.length > 0 ? (
         <>
           <div className="glass-card p-4 border-sky-500/30 bg-sky-500/5 flex items-start gap-3 text-xs">
             <Info className="w-4 h-4 text-[#38BDF8] shrink-0 mt-0.5" />

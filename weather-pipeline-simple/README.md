@@ -267,7 +267,7 @@ docker compose ps
 ```
 All ports are bound to `127.0.0.1` for security:
 - **Web Platform UI (Next.js)**: `http://127.0.0.1:3001` (Pages: `/`, `/overview`, `/live-weather`, `/air-quality`, `/map`, `/compare`, `/history`, `/risk`, `/forecasts`, `/quality`, `/pipeline`, `/metabase`, `/about`)
-- **Backend REST API (FastAPI)**: `http://127.0.0.1:8000` (Endpoints: `/api/v1/health`, `/overview`, `/weather/live`, `/air-quality`, `/cities`, `/cities/{city}`, `/compare`, `/history`, `/risk`, `/forecasts`, `/quality`, `/pipeline`)
+- **Backend REST API (FastAPI)**: `http://127.0.0.1:8000` (Endpoints: `/api/v1/health`, `/api/v1/readiness`, `/overview`, `/weather/live`, `/air-quality`, `/cities`, `/cities/{city}`, `/compare`, `/history`, `/risk`, `/forecasts`, `/quality`, `/pipeline`)
 - **Airflow UI**: `http://127.0.0.1:8081`
 - **Metabase UI**: `http://127.0.0.1:3000`
 - **PostgreSQL**: `127.0.0.1:5433`

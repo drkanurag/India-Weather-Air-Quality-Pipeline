@@ -203,8 +203,17 @@ export default function HomePage() {
                   <span>Batch day: {activeCity.date}</span>
                 </div>
               </div>
-            ) : (
+            ) : !data && !error ? (
               <div className="h-64 rounded-2xl border border-[var(--border-subtle)] animate-pulse bg-slate-500/10" />
+            ) : (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-black/25 dark:bg-[#0D1021]/90 p-6 space-y-3 text-xs">
+                <div className="text-sm font-bold text-[#38BDF8]">Pipeline Connected · Awaiting Initial Batch</div>
+                <p className="text-[var(--text-secondary)] leading-relaxed">
+                  PostgreSQL and FastAPI are healthy, and no analytical snapshots have been generated yet. Trigger{" "}
+                  <code>weather_master_pipeline_dag</code> and <code>weather_live_dag</code> in Apache Airflow to
+                  populate live telemetry across all 8 Indian cities.
+                </p>
+              </div>
             )}
           </div>
         </div>
