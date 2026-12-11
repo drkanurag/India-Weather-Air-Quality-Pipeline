@@ -135,3 +135,20 @@ export interface Pm25Forecast {
   baseline_7d_mae: number | null;
   beats_baseline: boolean;
 }
+
+export interface MetabaseStatus {
+  service_status: string;
+  dashboard_status: string;
+  dashboard_name: string | null;
+  dashboard_id: number | null;
+  dashboard_url: string | null;
+  metabase_home_url: string;
+  total_cards: number | null;
+  total_filters: number | null;
+  refresh_seconds: number | null;
+  embedding_available: boolean;
+  stale_metadata_detected?: boolean;
+  duplicate_dashboards_detected?: number;
+  message: string;
+  checked_at: string;
+}

@@ -17,41 +17,74 @@ jobs:
         working-directory: weather-pipeline-simple
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
       - name: Install Apache Airflow 2.9.2 with official constraints
         run: |
           python -m pip install --upgrade pip
-          pip install "apache-airflow[postgres]==2.9.2" pandas numpy psycopg2-binary requests --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.9.2/constraints-3.11.txt"
+          pip install "apache-airflow[postgres]==2.9.2" pandas numpy psycopg2-binary requests pip-audit --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.9.2/constraints-3.11.txt"
 
       - name: Run unit and regression tests
         run: python -m unittest discover -s tests -p "test_pipeline.py" -v
+
+      - name: Audit Apache Airflow 2.9.2 Python dependencies
+        run: |
+          set +e
+          pip-audit --format json --output airflow-pip-audit.json
+          rc=$?
+          set -e
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path("airflow-pip-audit.json").read_text(encoding="utf-8"))
+          assert isinstance(data, dict) and "dependencies" in data, "pip-audit failed to produce valid report"
+          vulns = sum(len(d.get("vulns", [])) for d in data["dependencies"])
+          print(f"Airflow pip-audit completed cleanly: {len(data['dependencies'])} packages scanned, {vulns} known advisories under Airflow 2.9.2 constraints")
+          PY
+          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+
+      - name: Upload Airflow pip-audit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: airflow-pip-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: weather-pipeline-simple/airflow-pip-audit.json
+          if-no-files-found: error
 
   backend-and-frontend-tests:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
-      - name: Install FastAPI backend test dependencies and run tests
+      - name: Install FastAPI backend test dependencies, enforce pip-audit, and run tests
         working-directory: weather-pipeline-simple
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt
+          pip install -r backend/requirements.txt pip-audit
+          pip-audit -r backend/requirements.txt --format json --output backend-pip-audit.json
           python -m unittest discover -s backend/tests -v
 
+      - name: Upload backend pip-audit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-pip-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: weather-pipeline-simple/backend-pip-audit.json
+          if-no-files-found: error
+
       - name: Set up Node.js 24 LTS
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: "npm"
@@ -76,7 +109,7 @@ jobs:
 
       - name: Upload frontend security audit report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: frontend-npm-audit-${{ github.run_id }}-${{ github.run_attempt }}
           path: weather-pipeline-simple/frontend/npm-audit-report.json
@@ -103,10 +136,10 @@ jobs:
         working-directory: weather-pipeline-simple
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -130,10 +163,10 @@ jobs:
         working-directory: weather-pipeline-simple
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -162,10 +195,10 @@ jobs:
         working-directory: weather-pipeline-simple
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python 3.11 for deployment & Metabase API verification
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -190,6 +223,11 @@ jobs:
                   "METABASE_ANALYTICS_USER=metabase_ro",
                   "METABASE_ANALYTICS_PASSWORD=ci_ro_password_2026",
                   "METABASE_URL=http://127.0.0.1:3000",
+                  "METABASE_INTERNAL_URL=http://metabase:3000",
+                  "METABASE_PUBLIC_URL=http://127.0.0.1:3000",
+                  "METABASE_DASHBOARD_NAME=India Environmental Intelligence Dashboard",
+                  "METABASE_REFRESH_SECONDS=300",
+                  "METABASE_AUTO_PROVISION=false",
                   "METABASE_EMAIL=ci-admin@weather-pipeline.local",
                   "METABASE_PASSWORD=CiMetabasePass2026!",
                   "BACKEND_CORS_ORIGINS=http://127.0.0.1:3001,http://localhost:3001",
@@ -493,7 +531,67 @@ jobs:
               )
               urllib.request.urlopen(req, timeout=30).read()
           PY
-          python metabase/setup_metabase.py
+          docker compose --profile provision run --rm metabase-provision
+
+      - name: Scan frontend container image with Trivy (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: weather-web-frontend:1.0.0
+          format: json
+          output: weather-pipeline-simple/frontend-container-audit.json
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Scan backend container image with Trivy (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: weather-api-backend:1.0.0
+          format: json
+          output: weather-pipeline-simple/backend-container-audit.json
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Scan Airflow container image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: weather-airflow-simple:2.9.2
+          format: json
+          output: weather-pipeline-simple/airflow-container-audit.json
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+
+      - name: Scan PostgreSQL container image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: postgres:15-alpine
+          format: json
+          output: weather-pipeline-simple/postgres-container-audit.json
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+
+      - name: Scan Metabase container image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: metabase/metabase:v0.50.32
+          format: json
+          output: weather-pipeline-simple/metabase-container-audit.json
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+
+      - name: Upload container security audit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-security-audits-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            weather-pipeline-simple/frontend-container-audit.json
+            weather-pipeline-simple/backend-container-audit.json
+            weather-pipeline-simple/airflow-container-audit.json
+            weather-pipeline-simple/postgres-container-audit.json
+            weather-pipeline-simple/metabase-container-audit.json
+          if-no-files-found: error
 
       - name: Capture automated Playwright screenshots and verify Metabase auto-refresh
         run: |
@@ -504,7 +602,7 @@ jobs:
 
       - name: Upload Playwright verification screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platform-verification-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.PLATFORM_ARTIFACT_DIR }}/

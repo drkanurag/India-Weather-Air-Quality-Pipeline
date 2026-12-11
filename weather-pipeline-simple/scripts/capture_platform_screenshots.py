@@ -56,6 +56,11 @@ REQUIRED_CHECKS = (
     "theme_toggle_light_mode",
     "mobile_no_horizontal_overflow",
     "interactive_navigation",
+    "frontend_metabase_hub_loaded",
+    "frontend_metabase_status_verified",
+    "frontend_metabase_dashboard_link_valid",
+    "frontend_metabase_navigation_verified",
+    "frontend_metabase_fallback_verified",
     "airflow_home_rendered",
     "airflow_master_grid_rendered",
     "metabase_dashboard_rendered",
@@ -78,6 +83,9 @@ REQUIRED_SCREENSHOTS = (
     "web_overview_light_desktop.png",
     "web_home_mobile.png",
     "web_overview_mobile.png",
+    "web_metabase_hub_desktop.png",
+    "web_metabase_hub_mobile.png",
+    "metabase_dashboard_opened_from_frontend.png",
     "airflow_dags_overview.png",
     "airflow_master_pipeline_grid.png",
     "metabase_dashboard_overview.png",
@@ -494,11 +502,131 @@ def _run_with_playwright(
             else:
                 results["checks"]["interactive_navigation"] = False
 
+            # 1b. Frontend Metabase Hub status, dynamic link, popup navigation, fallback & error states
+            try:
+                mb_api_status = _http_json(f"{backend_url}/api/v1/metabase/status")
+                mb_hub_resp = page.goto(f"{frontend_url}/metabase", wait_until="networkidle", timeout=45000)
+                page.wait_for_timeout(1500)
+                hub_badge = page.locator("[data-testid='metabase-status-badge']")
+                hub_link = page.get_by_role("link", name="Open Environmental Intelligence Dashboard").first
+                fallback_card = page.locator("[data-testid='metabase-embed-fallback']")
+                results["checks"]["frontend_metabase_hub_loaded"] = (
+                    mb_hub_resp is not None
+                    and 200 <= mb_hub_resp.status < 300
+                    and hub_badge.count() == 1
+                )
+                results["checks"]["frontend_metabase_status_verified"] = (
+                    mb_api_status.get("dashboard_status") == "ready"
+                    and dash_id is not None
+                    and mb_api_status.get("dashboard_id") == dash_id
+                    and "Dashboard Available" in (hub_badge.inner_text() if hub_badge.count() == 1 else "")
+                )
+                href_val = hub_link.get_attribute("href") if hub_link.count() == 1 else None
+                results["checks"]["frontend_metabase_dashboard_link_valid"] = bool(
+                    href_val and dash_id is not None and f"/dashboard/{dash_id}#refresh=" in href_val
+                )
+                results["checks"]["frontend_metabase_fallback_verified"] = (
+                    fallback_card.count() == 1
+                    and "X-Frame-Options" in fallback_card.inner_text()
+                )
+                hub_shot = OUT_DIR / "web_metabase_hub_desktop.png"
+                page.screenshot(path=str(hub_shot), full_page=False)
+                results["screenshots"].append(str(hub_shot))
+
+                if mb_token and hub_link.count() == 1:
+                    ctx.add_cookies([{"name": "metabase.SESSION", "value": mb_token, "url": mb_url}])
+                    with page.expect_popup(timeout=30000) as popup_info:
+                        hub_link.click()
+                    opened_mb = popup_info.value
+                    opened_mb.wait_for_load_state("networkidle", timeout=45000)
+                    opened_mb.wait_for_timeout(2500)
+                    opened_mb.wait_for_selector("text=KPI: Total cities monitored", timeout=30000)
+                    opened_body = opened_mb.locator("body").inner_text()
+                    opened_title = opened_mb.title()
+                    results["checks"]["frontend_metabase_navigation_verified"] = (
+                        f"/dashboard/{dash_id}" in opened_mb.url
+                        and "login" not in opened_mb.url.lower()
+                        and (
+                            "India Environmental Intelligence Dashboard" in opened_body
+                            or "India Environmental Intelligence Dashboard" in opened_title
+                            or "KPI: Total cities monitored" in opened_body
+                        )
+                    )
+                    opened_shot = OUT_DIR / "metabase_dashboard_opened_from_frontend.png"
+                    opened_mb.screenshot(path=str(opened_shot), full_page=False)
+                    results["screenshots"].append(str(opened_shot))
+                    opened_mb.close()
+                else:
+                    results["checks"]["frontend_metabase_navigation_verified"] = False
+
+                # Verify offline and provisioning_required UI states using an isolated browser context
+                sim_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+                sim_page = sim_ctx.new_page()
+                sim_page.route(
+                    "**/api/v1/metabase/status*",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "service_status": "offline",
+                            "dashboard_status": "offline",
+                            "dashboard_name": "India Environmental Intelligence Dashboard",
+                            "dashboard_id": None,
+                            "dashboard_url": None,
+                            "metabase_home_url": mb_url,
+                            "total_cards": None,
+                            "total_filters": None,
+                            "refresh_seconds": 300,
+                            "embedding_available": False,
+                            "message": "Metabase service is unreachable.",
+                            "checked_at": "2026-12-11T12:00:00+05:30",
+                        }),
+                    ),
+                )
+                sim_page.goto(f"{frontend_url}/metabase", wait_until="networkidle", timeout=30000)
+                offline_ok = "Metabase Offline" in sim_page.locator("[data-testid='metabase-status-badge']").inner_text()
+                sim_page.unroute("**/api/v1/metabase/status*")
+                sim_page.route(
+                    "**/api/v1/metabase/status*",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "service_status": "online",
+                            "dashboard_status": "provisioning_required",
+                            "dashboard_name": "India Environmental Intelligence Dashboard",
+                            "dashboard_id": None,
+                            "dashboard_url": None,
+                            "metabase_home_url": mb_url,
+                            "total_cards": None,
+                            "total_filters": None,
+                            "refresh_seconds": 300,
+                            "embedding_available": False,
+                            "message": "Dashboard not found. Run provisioning.",
+                            "checked_at": "2026-12-11T12:00:00+05:30",
+                        }),
+                    ),
+                )
+                sim_page.reload(wait_until="networkidle", timeout=30000)
+                prov_ok = (
+                    "Provisioning Required" in sim_page.locator("[data-testid='metabase-status-badge']").inner_text()
+                    and sim_page.locator("[data-testid='metabase-setup-guide']").count() == 1
+                )
+                sim_ctx.close()
+                if not (offline_ok and prov_ok):
+                    results["errors"].append("Frontend Metabase Hub did not render offline or provisioning_required fallback states")
+            except Exception as exc:
+                results["errors"].append(f"Frontend Metabase Hub verification failed: {type(exc).__name__}: {exc}")
+
             # 2. Mobile viewport (390x844)
             mctx = browser.new_context(viewport={"width": 390, "height": 844})
             mpage = mctx.new_page()
             _track_browser_errors(mpage, "frontend mobile", results)
-            for route, fname in [("/", "web_home_mobile.png"), ("/overview", "web_overview_mobile.png")]:
+            for route, fname in [
+                ("/", "web_home_mobile.png"),
+                ("/overview", "web_overview_mobile.png"),
+                ("/metabase", "web_metabase_hub_mobile.png"),
+            ]:
                 response = mpage.goto(f"{frontend_url}{route}", wait_until="networkidle", timeout=45000)
                 mpage.wait_for_timeout(2000)
                 if response is None or not 200 <= response.status < 300:

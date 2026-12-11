@@ -121,3 +121,12 @@ All 13 CSV outputs passed schema, timestamp/date parsing, non-null primary keys,
 ![Web Platform Home Mobile](screenshots/web_home_mobile.png)
 ![Airflow Master Pipeline Grid](screenshots/airflow_master_pipeline_grid.png)
 ![Metabase Dashboard Filtered + 5-Min Refresh](screenshots/metabase_dashboard_overview.png)
+
+## 8. Dynamic Metabase Discovery, Python Audit & Hub Verification
+
+- **Root Cause & Fix for Local Metabase Visibility**:
+  - Local Metabase (`dashboard_id=2`, 27 cards, 4 filters, `metabase_ro`) was running cleanly, but `/metabase` attempted cross-origin embedding (`<iframe>` at `:3001` loading `:3000`, blocked by `X-Frame-Options: DENY` and `frame-ancestors 'none'`), `METABASE_PUBLIC_URL` pointed to the homepage instead of `/dashboard/2#refresh=300`, and `/metabase` displayed hardcoded defaults instead of verifying live status.
+  - Added `backend/app/metabase_service.py` + `GET /api/v1/metabase/status`, persisted atomic metadata in `metabase/dashboard_metadata.json` and PostgreSQL `metabase_dashboard_metadata`, added `metabase-provision` Compose profile (`metabase/Dockerfile`), and updated `/metabase` to verify live status and open `http://127.0.0.1:3000/dashboard/2#refresh=300` in a new tab.
+- **Python Dependency Security Audit (`pip-audit`)**:
+  - Upgraded `backend/requirements.txt` (`fastapi==0.167.0`, `starlette==1.10.0`, `uvicorn[standard]==0.56.0`, `sqlalchemy==2.0.59`, `psycopg2-binary==2.9.13`, `pydantic==2.14.4`, `httpx==0.29.0`) and `pip`/`setuptools` in `backend/Dockerfile` + `metabase/Dockerfile`, resolving all 14 Starlette + 15 base-image pip/setuptools advisories (`No known vulnerabilities found` in both `backend/requirements.txt` and `weather-api-backend:1.0.0`).
+  - Audited `weather-airflow-simple:2.9.2` (`376` packages): recorded `528` upstream advisories across `63` packages under official `apache-airflow==2.9.2` constraints (tracked as upstream Airflow 2.9.2 constraint debt requiring a future Airflow 2.10+/3.x migration).

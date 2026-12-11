@@ -15,6 +15,7 @@ const ALLOWED_API_ROOTS = new Set([
   "forecasts",
   "quality",
   "pipeline",
+  "metabase",
 ]);
 
 export async function GET(

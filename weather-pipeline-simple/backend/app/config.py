@@ -1,7 +1,8 @@
 from functools import lru_cache
 import os
+from pathlib import Path
 import re
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 _DSN_CRED_RE = re.compile(r"(postgresql(?:\+\w+)?://[^:/\s]+:)([^@/\s]+)(@)")
 
@@ -12,6 +13,14 @@ def _env_first(*keys: str, default: str = "") -> tuple[str, str]:
         if val is not None and val.strip() != "":
             return val.strip(), key
     return default, keys[0]
+
+
+def validate_http_url(url: str, label: str = "URL") -> str:
+    cleaned = str(url or "").strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid {label}: expected an http:// or https:// URL")
+    return cleaned
 
 
 class Settings:
@@ -36,9 +45,27 @@ class Settings:
         self.database_url = os.environ.get("BACKEND_DATABASE_URL", "").strip()
         self.airflow_health_url = os.environ.get("AIRFLOW_HEALTH_URL", "http://127.0.0.1:8081/health").strip()
         self.airflow_public_url = os.environ.get("AIRFLOW_PUBLIC_URL", "http://127.0.0.1:8081").strip()
-        self.metabase_public_url = os.environ.get(
-            "METABASE_PUBLIC_URL", "http://127.0.0.1:3000/dashboard/2#refresh=300"
+
+        raw_internal_mb = os.environ.get("METABASE_INTERNAL_URL", "http://metabase:3000").strip()
+        raw_public_mb = os.environ.get("METABASE_PUBLIC_URL", "http://127.0.0.1:3000").strip()
+        self.metabase_internal_url = validate_http_url(raw_internal_mb, "METABASE_INTERNAL_URL")
+        self.metabase_public_url = validate_http_url(raw_public_mb, "METABASE_PUBLIC_URL")
+        self.metabase_dashboard_name = (
+            os.environ.get("METABASE_DASHBOARD_NAME", "India Environmental Intelligence Dashboard").strip()
+            or "India Environmental Intelligence Dashboard"
+        )
+        refresh_sec = int(os.environ.get("METABASE_REFRESH_SECONDS", "300"))
+        if refresh_sec <= 0:
+            raise ValueError("METABASE_REFRESH_SECONDS must be positive")
+        self.metabase_refresh_seconds = refresh_sec
+
+        self.metabase_email = os.environ.get("METABASE_EMAIL", "").strip()
+        self.metabase_password = os.environ.get("METABASE_PASSWORD", "").strip()
+        default_meta_path = Path(__file__).resolve().parents[2] / "metabase" / "dashboard_metadata.json"
+        self.metabase_metadata_file = os.environ.get(
+            "METABASE_METADATA_FILE", str(default_meta_path)
         ).strip()
+
         self.cache_ttl_seconds = int(os.environ.get("BACKEND_CACHE_TTL_SECONDS", "30"))
         self.historical_lookback_days = int(os.environ.get("PIPELINE_HISTORICAL_DAYS", "90"))
 
@@ -58,11 +85,12 @@ class Settings:
 
     def redact_secret(self, raw_text: str) -> str:
         masked = _DSN_CRED_RE.sub(r"\1***\3", str(raw_text or ""))
-        if self.ro_password:
-            masked = masked.replace(self.ro_password, "***")
-            quoted = quote_plus(self.ro_password)
-            if quoted:
-                masked = masked.replace(quoted, "***")
+        for secret in (self.ro_password, self.metabase_password):
+            if secret:
+                masked = masked.replace(secret, "***")
+                quoted = quote_plus(secret)
+                if quoted:
+                    masked = masked.replace(quoted, "***")
         return masked
 
     def sanitized_summary(self) -> dict:

@@ -1483,6 +1483,51 @@ class BrowserVerificationTests(unittest.TestCase):
                 failures = browser_verification.validate_browser_results(results)
             self.assertTrue(any("outside this run's artifact directory" in item for item in failures))
 
+    def test_metabase_provisioning_metadata_persistence_and_card_verification(self):
+        import json
+        import setup_metabase
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            meta_file = Path(tmpdir) / "dashboard_metadata.json"
+            setup_metabase.persist_dashboard_metadata(
+                metadata_file=meta_file,
+                dash_id=9,
+                dash_name="India Environmental Intelligence Dashboard",
+                total_cards=27,
+                total_filters=4,
+                refresh_seconds=300,
+                pg_conn_kwargs=None,
+            )
+            saved = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["dashboard_id"], 9)
+            self.assertEqual(saved["total_cards"], 27)
+            self.assertEqual(saved["total_filters"], 4)
+            self.assertEqual(saved["provisioning_status"], "ready")
+            self.assertNotIn("password", str(saved).lower())
+            self.assertNotIn("token", str(saved).lower())
+
+        with patch.object(setup_metabase, "api_request", return_value={"status": "completed"}):
+            setup_metabase.verify_dashboard_cards("http://127.0.0.1:3000", "tok", [{"card_id": 101}])
+
+        with patch.object(setup_metabase, "api_request", return_value={"status": "failed", "error": "bad sql"}):
+            with self.assertRaises(RuntimeError):
+                setup_metabase.verify_dashboard_cards("http://127.0.0.1:3000", "tok", [{"card_id": 101}])
+
+        for check in (
+            "frontend_metabase_hub_loaded",
+            "frontend_metabase_status_verified",
+            "frontend_metabase_dashboard_link_valid",
+            "frontend_metabase_navigation_verified",
+            "frontend_metabase_fallback_verified",
+        ):
+            self.assertIn(check, browser_verification.REQUIRED_CHECKS)
+        for shot in (
+            "web_metabase_hub_desktop.png",
+            "web_metabase_hub_mobile.png",
+            "metabase_dashboard_opened_from_frontend.png",
+        ):
+            self.assertIn(shot, browser_verification.REQUIRED_SCREENSHOTS)
+
 
 if __name__ == "__main__":
     unittest.main()

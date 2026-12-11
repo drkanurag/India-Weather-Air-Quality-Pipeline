@@ -27,9 +27,12 @@ docker compose up --build -d
 docker compose ps
 ```
 
-- **Web Platform UI (Next.js + FastAPI)**: `http://127.0.0.1:3001` (FastAPI API docs at `http://127.0.0.1:8000/docs`, read-only `metabase_ro` DB account)
+- **Web Platform UI (Next.js + FastAPI)**: `http://127.0.0.1:3001` (FastAPI API docs at `http://127.0.0.1:8000/docs`, read-only `metabase_ro` DB account; `/metabase` discovers the live Metabase dashboard URL dynamically via `/api/v1/metabase/status`)
 - **Airflow UI**: `http://127.0.0.1:8081` (DAGs start unpaused; trigger `weather_master_pipeline_dag` and `weather_live_dag`)
-- **Metabase UI**: `http://127.0.0.1:3000` (**India Environmental Intelligence Dashboard**, `Asia/Kolkata` timezone, read-only `metabase_ro` DB account)
+- **Metabase UI**: `http://127.0.0.1:3000` (**India Environmental Intelligence Dashboard**, `Asia/Kolkata` timezone, read-only `metabase_ro` DB account). Provision or restore idempotently without losing existing data using:
+  ```powershell
+  docker compose --profile provision run --rm metabase-provision
+  ```
 
 > **Metabase Image Tag Note:** `docker-compose.yml` uses `metabase/metabase:v0.50.32`. Run `docker pull metabase/metabase:v0.50.32` before starting the stack and replace the tag with a valid Metabase release tag if the pull fails.
 

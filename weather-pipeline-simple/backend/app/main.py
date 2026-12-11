@@ -12,6 +12,7 @@ import httpx
 from .cache import TTLCache
 from .config import get_settings
 from .db import IST, diagnose_database_error, get_existing_tables, query_all, query_one, table_exists
+from .metabase_service import get_metabase_status
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1146,11 +1147,18 @@ def create_app() -> FastAPI:
             if table_exists("pipeline_api_metrics")
             else []
         )
+        mb_status = cached(
+            "metabase_status",
+            lambda: get_metabase_status(settings),
+            should_cache=lambda d: d.get("dashboard_status") == "ready",
+        )
         return {
             "airflow_health": _probe_airflow_health(),
             "links": {
                 "airflow_url": settings.airflow_public_url,
-                "metabase_url": settings.metabase_public_url,
+                "metabase_url": mb_status.get("dashboard_url") or mb_status.get("metabase_home_url"),
+                "metabase_home_url": mb_status.get("metabase_home_url"),
+                "metabase_dashboard_url": mb_status.get("dashboard_url"),
             },
             "dags": AIRFLOW_DAG_GRAPH,
             "latest_by_dag": latest_by_dag,
@@ -1158,17 +1166,31 @@ def create_app() -> FastAPI:
             "api_telemetry": api_telemetry,
             "csv_outputs": CSV_OUTPUT_CATALOG,
             "metabase_summary": {
-                "dashboard_name": "India Environmental Intelligence Dashboard",
-                "total_cards": 27,
+                "dashboard_name": mb_status.get("dashboard_name") or settings.metabase_dashboard_name,
+                "dashboard_id": mb_status.get("dashboard_id"),
+                "dashboard_status": mb_status.get("dashboard_status"),
+                "service_status": mb_status.get("service_status"),
+                "total_cards": mb_status.get("total_cards"),
+                "total_filters": mb_status.get("total_filters"),
                 "kpi_cards": 8,
                 "analytical_charts": 12,
                 "dq_cards": 3,
                 "geo_map_cards": 1,
                 "optional_analytics_cards": 3,
                 "filters": ["City", "Date range", "Environmental risk category", "AQI category"],
-                "auto_refresh_minutes": 5,
+                "auto_refresh_minutes": max(1, settings.metabase_refresh_seconds // 60),
             },
         }
+
+    @app.get("/api/v1/metabase/status")
+    def metabase_status(refresh: bool = Query(default=False)):
+        if refresh:
+            return get_metabase_status(settings)
+        return cached(
+            "metabase_status",
+            lambda: get_metabase_status(settings),
+            should_cache=lambda d: d.get("dashboard_status") == "ready",
+        )
 
     return app
 

@@ -1,7 +1,10 @@
 """Provision 'India Environmental Intelligence Dashboard' idempotently via the Metabase API."""
+import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -948,15 +951,180 @@ def upsert_card(base_url, token, existing_cards, spec):
     return saved
 
 
+def persist_dashboard_metadata(
+    metadata_file,
+    dash_id,
+    dash_name,
+    total_cards,
+    total_filters,
+    refresh_seconds,
+    pg_conn_kwargs=None,
+    ro_user="metabase_ro",
+):
+    payload = {
+        "dashboard_id": int(dash_id),
+        "dashboard_name": dash_name,
+        "total_cards": int(total_cards),
+        "total_filters": int(total_filters),
+        "refresh_seconds": int(refresh_seconds),
+        "provisioning_status": "ready",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    target = Path(metadata_file)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=str(target.parent),
+        prefix=".dashboard_metadata_",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        json.dump(payload, tmp, indent=2)
+        tmp.write("\n")
+        tmp_path = Path(tmp.name)
+    os.replace(tmp_path, target)
+
+    if pg_conn_kwargs and pg_conn_kwargs.get("password"):
+        try:
+            import psycopg2
+
+            with psycopg2.connect(**pg_conn_kwargs) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS metabase_dashboard_metadata (
+                            dashboard_name TEXT PRIMARY KEY,
+                            dashboard_id INTEGER NOT NULL,
+                            total_cards INTEGER NOT NULL,
+                            total_filters INTEGER NOT NULL,
+                            refresh_seconds INTEGER NOT NULL,
+                            provisioning_status TEXT NOT NULL,
+                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        );
+                        """
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO metabase_dashboard_metadata
+                            (dashboard_name, dashboard_id, total_cards, total_filters,
+                             refresh_seconds, provisioning_status, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                        ON CONFLICT (dashboard_name) DO UPDATE SET
+                            dashboard_id = EXCLUDED.dashboard_id,
+                            total_cards = EXCLUDED.total_cards,
+                            total_filters = EXCLUDED.total_filters,
+                            refresh_seconds = EXCLUDED.refresh_seconds,
+                            provisioning_status = EXCLUDED.provisioning_status,
+                            updated_at = NOW();
+                        """,
+                        (
+                            dash_name,
+                            int(dash_id),
+                            int(total_cards),
+                            int(total_filters),
+                            int(refresh_seconds),
+                            "ready",
+                        ),
+                    )
+                    if ro_user:
+                        cur.execute(
+                            f'GRANT SELECT ON metabase_dashboard_metadata TO "{ro_user}";'
+                        )
+                conn.commit()
+        except Exception as exc:
+            print(f"Note: could not persist metabase_dashboard_metadata to PostgreSQL ({exc})")
+
+
+def wait_for_metabase_health(base_url, wait_seconds=0):
+    deadline = time.monotonic() + max(0, int(wait_seconds))
+    while True:
+        try:
+            health = api_request(base_url, "GET", "/api/health")
+            if health.get("status") == "ok":
+                return
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            raise SystemExit(
+                f"Metabase at {base_url} is not healthy. Check `docker compose ps` and `docker compose logs metabase`."
+            )
+        time.sleep(3)
+
+
+def verify_analytical_readiness(pg_conn_kwargs, ro_user, ro_password):
+    if not pg_conn_kwargs or not pg_conn_kwargs.get("password"):
+        return
+    try:
+        import psycopg2
+    except ImportError:
+        return
+
+    required = ("weather_features_final", "weather_dashboard_latest", "city_risk_scores")
+    with psycopg2.connect(**pg_conn_kwargs) as conn:
+        with conn.cursor() as cur:
+            for tbl in required:
+                cur.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = 'public' AND table_name = %s
+                    )
+                    """,
+                    (tbl,),
+                )
+                if not cur.fetchone()[0]:
+                    raise SystemExit(
+                        f"data_not_ready: required table '{tbl}' is missing. Trigger weather_master_pipeline_dag in Airflow first."
+                    )
+                cur.execute(f"SELECT COUNT(*) FROM {tbl}")
+                if int(cur.fetchone()[0] or 0) <= 0:
+                    raise SystemExit(
+                        f"data_not_ready: required table '{tbl}' is empty. Trigger weather_master_pipeline_dag in Airflow first."
+                    )
+
+    ro_kwargs = dict(pg_conn_kwargs, user=ro_user, password=ro_password)
+    with psycopg2.connect(**ro_kwargs) as ro_conn:
+        with ro_conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM weather_dashboard_latest")
+            cur.fetchone()
+
+
+def verify_dashboard_cards(base_url, token, dashcards):
+    failed = []
+    for dc in dashcards:
+        card_id = dc["card_id"]
+        res = api_request(base_url, "POST", f"/api/card/{card_id}/query", payload={}, token=token)
+        if res.get("status") != "completed":
+            failed.append((card_id, res.get("status"), res.get("error")))
+    if failed:
+        raise RuntimeError(f"Metabase card query verification failed: {failed[:3]}")
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Provision India Environmental Intelligence Dashboard in Metabase")
+    parser.add_argument("--wait-seconds", type=int, default=0, help="Seconds to wait for Metabase health")
+    parser.add_argument("--skip-query-verify", action="store_true", help="Skip post-provisioning card query execution check")
+    args = parser.parse_args()
+
     project_dir = Path(__file__).resolve().parents[1]
     load_dotenv(project_dir / ".env")
 
-    base_url = os.environ.get("METABASE_URL", "http://127.0.0.1:3000")
-    email = os.environ.get("METABASE_EMAIL")
-    password = os.environ.get("METABASE_PASSWORD")
+    base_url = os.environ.get("METABASE_URL", "http://127.0.0.1:3000").strip().rstrip("/")
+    public_url = os.environ.get("METABASE_PUBLIC_URL", base_url).strip().rstrip("/")
+    dashboard_name = os.environ.get("METABASE_DASHBOARD_NAME", DASHBOARD_NAME).strip() or DASHBOARD_NAME
+    refresh_seconds = int(os.environ.get("METABASE_REFRESH_SECONDS", "300"))
+    metadata_file = os.environ.get(
+        "METABASE_METADATA_FILE",
+        str(project_dir / "metabase" / "dashboard_metadata.json"),
+    )
+
+    email = os.environ.get("METABASE_EMAIL", "").strip()
+    password = os.environ.get("METABASE_PASSWORD", "").strip()
     if not email or not password:
-        raise SystemExit("Set METABASE_EMAIL and METABASE_PASSWORD before running this script.")
+        raise SystemExit(
+            "setup_required: Set METABASE_EMAIL and METABASE_PASSWORD in .env before running setup_metabase.py."
+        )
 
     pg_user = os.environ.get("METABASE_ANALYTICS_USER", "metabase_ro").strip() or "metabase_ro"
     pg_password = os.environ.get("METABASE_ANALYTICS_PASSWORD", "").strip()
@@ -964,6 +1132,39 @@ def main():
         raise SystemExit(
             "Set METABASE_ANALYTICS_PASSWORD for the read-only Metabase account before running setup_metabase.py."
         )
+
+    pg_conn_kwargs = None
+    if os.environ.get("POSTGRES_USER") and os.environ.get("POSTGRES_PASSWORD"):
+        pg_conn_kwargs = {
+            "host": os.environ.get("POSTGRES_HOST", "127.0.0.1").strip(),
+            "port": int(os.environ.get("POSTGRES_PORT", "5433")),
+            "dbname": os.environ.get("POSTGRES_DB", "weather_pipeline_db").strip(),
+            "user": os.environ["POSTGRES_USER"].strip(),
+            "password": os.environ["POSTGRES_PASSWORD"].strip(),
+        }
+
+    wait_for_metabase_health(base_url, wait_seconds=args.wait_seconds)
+    verify_analytical_readiness(pg_conn_kwargs, pg_user, pg_password)
+
+    props = api_request(base_url, "GET", "/api/session/properties")
+    if props.get("has-user-setup") is False:
+        allow_auto_setup = os.environ.get("METABASE_ALLOW_INITIAL_SETUP", "false").strip().lower() in ("1", "true", "yes")
+        setup_tok = props.get("setup-token")
+        if allow_auto_setup and setup_tok and len(password) >= 12 and "change_me" not in password.lower():
+            api_request(
+                base_url,
+                "POST",
+                "/api/setup",
+                payload={
+                    "token": setup_tok,
+                    "user": {"first_name": "Weather", "last_name": "Admin", "email": email, "password": password},
+                    "prefs": {"site_name": "AeroPulse India BI", "allow_tracking": False},
+                },
+            )
+        else:
+            raise SystemExit(
+                f"setup_required: Metabase initial administrator setup is not complete. Open {public_url} to create the admin user, then re-run provisioning."
+            )
 
     session = api_request(
         base_url,
@@ -1000,7 +1201,7 @@ def main():
 
     dashboards = api_request(base_url, "GET", "/api/dashboard", token=token)
     existing_dash = next(
-        (d for d in dashboards if d.get("name") == DASHBOARD_NAME),
+        (d for d in dashboards if not d.get("archived") and d.get("name") == dashboard_name),
         None,
     )
     params = dashboard_parameters()
@@ -1013,7 +1214,7 @@ def main():
             "POST",
             "/api/dashboard",
             payload={
-                "name": DASHBOARD_NAME,
+                "name": dashboard_name,
                 "description": "India Weather and Air Quality Intelligence Pipeline — KPIs, 12 analytical charts, and Data Quality monitoring",
                 "parameters": params,
             },
@@ -1055,10 +1256,23 @@ def main():
         base_url,
         "PUT",
         f"/api/dashboard/{dash_id}",
-        payload={"name": DASHBOARD_NAME, "parameters": params, "dashcards": dashcards, "auto_apply_filters": True},
+        payload={"name": dashboard_name, "parameters": params, "dashcards": dashcards, "auto_apply_filters": True},
         token=token,
     )
-    print(f"{dash_action} Metabase dashboard '{DASHBOARD_NAME}' ({len(dashcards)} cards) at {base_url}/dashboard/{dash_id}#refresh=300")
+    if not args.skip_query_verify:
+        verify_dashboard_cards(base_url, token, dashcards)
+
+    persist_dashboard_metadata(
+        metadata_file=metadata_file,
+        dash_id=dash_id,
+        dash_name=dashboard_name,
+        total_cards=len(dashcards),
+        total_filters=len(params),
+        refresh_seconds=refresh_seconds,
+        pg_conn_kwargs=pg_conn_kwargs,
+        ro_user=pg_user,
+    )
+    print(f"{dash_action} Metabase dashboard '{dashboard_name}' ({len(dashcards)} cards) at {public_url}/dashboard/{dash_id}#refresh={refresh_seconds}")
 
 
 if __name__ == "__main__":

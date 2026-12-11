@@ -145,8 +145,16 @@ services:
       PIPELINE_HISTORICAL_DAYS: ${PIPELINE_HISTORICAL_DAYS:-90}
       AIRFLOW_HEALTH_URL: http://airflow-webserver:8080/health
       AIRFLOW_PUBLIC_URL: ${AIRFLOW_PUBLIC_URL:-http://127.0.0.1:8081}
-      METABASE_PUBLIC_URL: ${METABASE_URL:-http://127.0.0.1:3000}
+      METABASE_INTERNAL_URL: ${METABASE_INTERNAL_URL:-http://metabase:3000}
+      METABASE_PUBLIC_URL: ${METABASE_PUBLIC_URL:-http://127.0.0.1:3000}
+      METABASE_DASHBOARD_NAME: ${METABASE_DASHBOARD_NAME:-India Environmental Intelligence Dashboard}
+      METABASE_REFRESH_SECONDS: ${METABASE_REFRESH_SECONDS:-300}
+      METABASE_EMAIL: ${METABASE_EMAIL:-}
+      METABASE_PASSWORD: ${METABASE_PASSWORD:-}
+      METABASE_METADATA_FILE: /app/metabase/dashboard_metadata.json
       BACKEND_CORS_ORIGINS: ${BACKEND_CORS_ORIGINS:-http://127.0.0.1:3001,http://localhost:3001}
+    volumes:
+      - ./metabase:/app/metabase:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5)"]
       interval: 15s
@@ -182,6 +190,40 @@ services:
         condition: service_healthy
     networks: [pipeline-net]
     restart: unless-stopped
+
+  metabase-provision:
+    build:
+      context: .
+      dockerfile: metabase/Dockerfile
+    image: weather-metabase-provision:1.0.0
+    container_name: metabase-provision
+    profiles: ["provision"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: weather_pipeline_db
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      METABASE_URL: ${METABASE_INTERNAL_URL:-http://metabase:3000}
+      METABASE_PUBLIC_URL: ${METABASE_PUBLIC_URL:-http://127.0.0.1:3000}
+      METABASE_DASHBOARD_NAME: ${METABASE_DASHBOARD_NAME:-India Environmental Intelligence Dashboard}
+      METABASE_REFRESH_SECONDS: ${METABASE_REFRESH_SECONDS:-300}
+      METABASE_EMAIL: ${METABASE_EMAIL:-}
+      METABASE_PASSWORD: ${METABASE_PASSWORD:-}
+      METABASE_ANALYTICS_USER: ${METABASE_ANALYTICS_USER:-metabase_ro}
+      METABASE_ANALYTICS_PASSWORD: ${METABASE_ANALYTICS_PASSWORD:-}
+      METABASE_METADATA_FILE: /app/metabase/dashboard_metadata.json
+    volumes:
+      - ./metabase:/app/metabase
+    depends_on:
+      postgres:
+        condition: service_healthy
+      metabase:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    networks: [pipeline-net]
+    restart: "no"
 
 volumes:
   postgres-data:

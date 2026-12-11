@@ -272,8 +272,132 @@ class BackendApiTests(unittest.TestCase):
         self.assertIn("params: Promise<{ path: string[] }>", proxy_text)
         self.assertIn("await context.params", proxy_text)
         self.assertIn("ALLOWED_API_ROOTS", proxy_text)
+        self.assertIn('"metabase"', proxy_text)
         self.assertIn("AbortSignal.timeout(15000)", proxy_text)
         self.assertIn('redirect: "error"', proxy_text)
+
+        metabase_page_text = (frontend_dir / "src" / "app" / "metabase" / "page.tsx").read_text(encoding="utf-8")
+        self.assertIn("/api/v1/metabase/status", metabase_page_text)
+        self.assertIn("Open Environmental Intelligence Dashboard", metabase_page_text)
+        self.assertIn("Open Metabase Administration", metabase_page_text)
+        self.assertIn("metabase-embed-fallback", metabase_page_text)
+
+    def test_metabase_url_validation_and_dynamic_discovery_states(self):
+        import json
+        import tempfile
+        from app.config import get_settings, validate_http_url
+        from app.metabase_service import build_metabase_dashboard_url, get_metabase_status, _clear_session_token
+
+        self.assertEqual(
+            build_metabase_dashboard_url("http://127.0.0.1:3000/", 7, 300),
+            "http://127.0.0.1:3000/dashboard/7#refresh=300",
+        )
+        with self.assertRaises(ValueError):
+            build_metabase_dashboard_url("javascript:alert(1)", 2, 300)
+        with self.assertRaises(ValueError):
+            build_metabase_dashboard_url("http://127.0.0.1:3000", 0, 300)
+        with self.assertRaises(ValueError):
+            build_metabase_dashboard_url("http://127.0.0.1:3000", 2, 0)
+        with self.assertRaises(ValueError):
+            validate_http_url("file:///etc/passwd")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            meta_file = Path(tmpdir) / "dashboard_metadata.json"
+            meta_file.write_text(
+                json.dumps({"dashboard_id": 2, "dashboard_name": "India Environmental Intelligence Dashboard"}),
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "METABASE_INTERNAL_URL": "http://metabase:3000",
+                    "METABASE_PUBLIC_URL": "http://127.0.0.1:3000",
+                    "METABASE_EMAIL": "admin@example.com",
+                    "METABASE_PASSWORD": "SecretMbPassword!99",
+                    "METABASE_METADATA_FILE": str(meta_file),
+                },
+                clear=False,
+            ):
+                get_settings.cache_clear()
+                _clear_session_token()
+                try:
+                    test_client = TestClient(create_app())
+                    # 1. Dynamic ID 7 discovered + stale metadata (ID 2) flagged + duplicate dashboard detected
+                    def make_resp(code, body=None, headers=None):
+                        r = unittest.mock.MagicMock()
+                        r.status_code = code
+                        r.content = b"ok" if body is not None else b""
+                        r.json.return_value = body
+                        r.headers = headers or {}
+                        r.raise_for_status = unittest.mock.MagicMock()
+                        return r
+
+                    with (
+                        patch("app.metabase_service.get_existing_tables", return_value={"weather_features_final", "weather_dashboard_latest", "city_risk_scores"}),
+                        patch("app.metabase_service.query_one", return_value={"cnt": 8}),
+                        patch("app.metabase_service.httpx.Client") as mock_http,
+                    ):
+                        client = mock_http.return_value.__enter__.return_value
+                        client.post.return_value = make_resp(200, {"id": "mb-session-secret-tok"})
+                        client.get.side_effect = [
+                            make_resp(200, {"status": "ok"}),
+                            make_resp(200, {"has-user-setup": True, "enable-embedding": False}, {"x-frame-options": "DENY"}),
+                            make_resp(
+                                200,
+                                [
+                                    {"id": 1, "name": "Unrelated"},
+                                    {"id": 5, "name": "India Environmental Intelligence Dashboard"},
+                                    {"id": 7, "name": "India Environmental Intelligence Dashboard"},
+                                ],
+                            ),
+                            make_resp(200, {"id": 7, "dashcards": [{"id": i} for i in range(27)], "parameters": [{"id": p} for p in range(4)], "enable_embedding": False}),
+                            make_resp(200, {"data": [{"id": 2, "name": "Weather Pipeline DB"}]}),
+                        ]
+                        res = test_client.get("/api/v1/metabase/status?refresh=true")
+                        self.assertEqual(res.status_code, 200)
+                        body = res.json()
+                        self.assertEqual(body["dashboard_status"], "ready")
+                        self.assertEqual(body["dashboard_id"], 7)
+                        self.assertEqual(body["dashboard_url"], "http://127.0.0.1:3000/dashboard/7#refresh=300")
+                        self.assertEqual(body["total_cards"], 27)
+                        self.assertEqual(body["total_filters"], 4)
+                        self.assertTrue(body["stale_metadata_detected"])
+                        self.assertEqual(body["duplicate_dashboards_detected"], 1)
+                        self.assertFalse(body["embedding_available"])
+                        self.assertNotIn("SecretMbPassword!99", res.text)
+                        self.assertNotIn("mb-session-secret-tok", res.text)
+                        self.assertNotIn("http://metabase:3000", res.text)
+
+                    # 2. Offline Metabase -> status offline, backend /health still 200
+                    with patch("app.metabase_service.httpx.Client") as mock_http:
+                        import httpx as real_httpx
+                        mock_http.return_value.__enter__.return_value.get.side_effect = real_httpx.ConnectError("down")
+                        off = get_metabase_status(get_settings())
+                        self.assertEqual(off["service_status"], "offline")
+                        self.assertEqual(off["dashboard_status"], "offline")
+                        self.assertIsNone(off["dashboard_url"])
+
+                    # 3. Deleted dashboard with stale metadata -> provisioning_required
+                    _clear_session_token()
+                    with (
+                        patch("app.metabase_service.get_existing_tables", return_value={"weather_features_final", "weather_dashboard_latest", "city_risk_scores"}),
+                        patch("app.metabase_service.query_one", return_value={"cnt": 8}),
+                        patch("app.metabase_service.httpx.Client") as mock_http,
+                    ):
+                        client = mock_http.return_value.__enter__.return_value
+                        client.post.return_value = make_resp(200, {"id": "tok2"})
+                        client.get.side_effect = [
+                            make_resp(200, {"status": "ok"}),
+                            make_resp(200, {"has-user-setup": True}),
+                            make_resp(200, [{"id": 1, "name": "Other"}]),
+                        ]
+                        prov = get_metabase_status(get_settings())
+                        self.assertEqual(prov["dashboard_status"], "provisioning_required")
+                        self.assertTrue(prov["stale_metadata_detected"])
+                        self.assertIsNone(prov["dashboard_url"])
+                finally:
+                    get_settings.cache_clear()
+                    _clear_session_token()
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ Urban weather and air quality fluctuate rapidly across Indian cities, yet raw me
 | Orchestration | Apache Airflow (`LocalExecutor`) | `apache/airflow:2.9.2` |
 | Processing & Analytics | Python, Pandas, NumPy, SQLAlchemy | Bundled in Airflow 2.9.2 + FastAPI services |
 | Warehouse & Metadata DB | PostgreSQL | `postgres:15-alpine` (`weather_pipeline_db`, `metabase`, `metabase_ro` read-only role) |
-| Backend REST API | FastAPI + Uvicorn + SQLAlchemy | `weather-api-backend:1.0.0` (`127.0.0.1:8000`, read-only `/api/v1/*`, `TTLCache`, GZip) |
+| Backend REST API | FastAPI + Uvicorn + SQLAlchemy | `weather-api-backend:1.0.0` (`127.0.0.1:8000`, read-only `/api/v1/*`, `GET /api/v1/metabase/status`, `TTLCache`, GZip, `fastapi==0.167.0` / `starlette==1.10.0`) |
 | Web Frontend | Next.js 16.5.1 + React 19.3.1 + TypeScript 5.9 + Tailwind + Framer Motion 12 + Recharts 2.15 + Leaflet 1.9 | `weather-web-frontend:1.0.0` (`127.0.0.1:3001`, **Node.js 24 LTS**, 13 interactive views, Dark/Light mode, self-hosted Inter font, allowlisted `/api/v1/*` proxy) |
 | File Exports | Local CSV stage store (`file_store.py`) | Date-stamped snapshots under `data/` |
 | BI Visualisation | Metabase | `metabase/metabase:v0.50.32` (`Asia/Kolkata`, companion 27-card dashboard) |
@@ -272,16 +272,19 @@ All ports are bound to `127.0.0.1` for security:
 - **Metabase UI**: `http://127.0.0.1:3000`
 - **PostgreSQL**: `127.0.0.1:5433`
 
-### 3. Run Pipelines & Provision Metabase
+### 3. Run Pipelines & Provision Metabase (Idempotently, Without Data Loss)
 1. In Airflow (`http://127.0.0.1:8081`), trigger `weather_master_pipeline_dag` and wait for ingestion → data quality → features → scoring to complete.
 2. Trigger `weather_live_dag` once (or wait 15 minutes) for `weather_live_readings`.
-3. In Metabase (`http://127.0.0.1:3000`), complete admin setup, then run:
+3. In Metabase (`http://127.0.0.1:3000`), complete initial admin setup (first run only), ensure `METABASE_EMAIL` and `METABASE_PASSWORD` are in `.env`, then run:
    ```powershell
-   $env:METABASE_EMAIL="you@example.com"
-   $env:METABASE_PASSWORD="your-metabase-password"
+   # Recommended Docker Compose one-shot provisioning (persists discovered dashboard ID):
+   docker compose --profile provision run --rm metabase-provision
+
+   # Or directly on the host:
    python metabase/setup_metabase.py
    ```
-   (Configured to connect using `METABASE_ANALYTICS_USER=metabase_ro`.)
+   `setup_metabase.py` waits for Metabase health, verifies PostgreSQL analytical readiness & `metabase_ro`, upserts all 27 cards and 4 Field Filters, verifies every card query, persists the discovered dashboard ID to `metabase/dashboard_metadata.json` and `weather_pipeline_db.metabase_dashboard_metadata`, and reports `{METABASE_PUBLIC_URL}/dashboard/<id>#refresh=300`.
+4. Open `http://127.0.0.1:3001/metabase` and click **Open Environmental Intelligence Dashboard** (opens the authenticated dashboard in a new tab; cross-origin embedding is intentionally disabled by Metabase's `X-Frame-Options: DENY` and `frame-ancestors 'none'` security headers).
 
 ## 18. Testing & CI Instructions
 ```bash
@@ -310,11 +313,23 @@ python -m playwright install chromium
 python scripts/capture_platform_screenshots.py
 ```
 The master run ID used by the trigger and integration test must match exactly; use a unique value for each run.
-GitHub Actions (`.github/workflows/tests.yml`) runs all five test jobs only on pushes to `main` and manual `workflow_dispatch`; active verification runs are serialized rather than canceled. CI sets `PIPELINE_CI_MODE=true`, disabling only the master, live and forecast cron schedules while leaving DAGs unpaused for explicit test triggers. The jobs are (1) `unit-tests` on Python 3.11 with Apache Airflow 2.9.2 (`constraints-3.11.txt`), (2) `backend-and-frontend-tests` running `backend/tests` plus **Node.js 24 LTS** `npm ci`, enforcing `npm audit --omit=dev --audit-level=high` and `npm audit --audit-level=high`, uploading `npm-audit-report.json`, and running `npm run lint`, `npm run typecheck`, and `npm run build` in `frontend/`, (3) `postgres-integration-tests` against a real `postgres:15-alpine` service container (`test_integration_postgres.py`), (4) `live-api-integration-tests` (`test_integration_api.py`), and (5) `docker-compose-deployment` starting the complete Compose stack, checking scheduler health, verifying the exact master/child DAG run IDs and dynamically discovered task sets, provisioning Metabase, and running `test_integration_deployment.py` across all 13 CSV outputs, 27 Metabase cards, 4 filters, and FastAPI routes. Dependabot alerts are configured in `.github/dependabot.yml` with `open-pull-requests-limit: 0` (preserving single-`main`-branch governance). In `scripts/capture_platform_screenshots.py`, `_is_metabase_asset_fallback_csp_event` validates Metabase `v0.50.32`'s 5 expected inline fallback CSP console notices strictly when all 5 `/app/dist/*.js` bundles return HTTP 2xx, leaving strict CSP (`script-src 'self'`) intact without `unsafe-inline` or `unsafe-eval`. Master run deadline defaults to 30 minutes, each child trigger to 20 minutes, and the complete deployment job to 60 minutes. Playwright verifies actual five-minute dashboard refresh requests and uploads its report and fresh screenshots to a run/attempt-specific artifact directory. The Chrome CDP fallback explicitly fails as unverified when mandatory Playwright checks are unavailable. For historical runtime evidence and committed documentation screenshots, see [`docs/EXECUTION_REPORT.md`](docs/EXECUTION_REPORT.md) and [`docs/screenshots/`](docs/screenshots/).
+GitHub Actions (`.github/workflows/tests.yml`) runs all five test jobs only on pushes to `main` and manual `workflow_dispatch`; active verification runs are serialized rather than canceled. CI sets `PIPELINE_CI_MODE=true`, disabling only the master, live and forecast cron schedules while leaving DAGs unpaused for explicit test triggers. The jobs are (1) `unit-tests` on Python 3.11 with Apache Airflow 2.9.2 (`constraints-3.11.txt`) plus `pip-audit` (`airflow-pip-audit.json` artifact), (2) `backend-and-frontend-tests` running `pip-audit -r backend/requirements.txt` (`backend-pip-audit.json` artifact), `backend/tests`, and **Node.js 24 LTS** `npm ci`, `npm audit --omit=dev --audit-level=high`, `npm audit --audit-level=high` (`npm-audit-report.json`), `npm run lint`, `npm run typecheck`, and `npm run build` in `frontend/`, (3) `postgres-integration-tests` against a real `postgres:15-alpine` service container (`test_integration_postgres.py`), (4) `live-api-integration-tests` (`test_integration_api.py`), and (5) `docker-compose-deployment` starting the complete Compose stack, verifying scheduler & Metabase health, executing `weather_master_pipeline_dag`, running `docker compose --profile provision run --rm metabase-provision`, scanning all 5 container images with SHA-pinned `aquasecurity/trivy-action` (`v0.36.0`, failing on fixable HIGH/CRITICAL CVEs in `weather-web-frontend:1.0.0` and `weather-api-backend:1.0.0` while uploading JSON audit artifacts for all 5 images), and running `capture_platform_screenshots.py` + `test_integration_deployment.py`. Official workflow actions are SHA-pinned to Node 24-compatible releases (`checkout@v7.0.1`, `setup-node@v7.2.0`, `setup-python@v7.1.0`, `upload-artifact@v7.0.2`). Dependabot alerts are configured in `.github/dependabot.yml` with `open-pull-requests-limit: 0` (preserving single-`main`-branch governance). In `scripts/capture_platform_screenshots.py`, `_is_metabase_asset_fallback_csp_event` validates Metabase `v0.50.32`'s 5 expected inline fallback CSP console notices strictly when all 5 `/app/dist/*.js` bundles return HTTP 2xx, leaving strict CSP (`script-src 'self'`) intact without `unsafe-inline` or `unsafe-eval`. Master run deadline defaults to 30 minutes, each child trigger to 20 minutes, and the complete deployment job to 60 minutes. Playwright verifies actual five-minute dashboard refresh requests, `/metabase` Hub discovery, and new-tab dashboard navigation, uploading its report and fresh screenshots to a run/attempt-specific artifact directory. For historical runtime evidence and committed documentation screenshots, see [`docs/EXECUTION_REPORT.md`](docs/EXECUTION_REPORT.md) and [`docs/screenshots/`](docs/screenshots/).
 
-## 19. Troubleshooting Guide
+## 19. Troubleshooting & Local Recovery Guide (Non-Destructive)
+- **Blank Metabase Iframe / Cross-Origin Embedding**: Metabase `v0.50.32` enforces `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`. Use the **Open Environmental Intelligence Dashboard** button on `http://127.0.0.1:3001/metabase` to launch the dynamically discovered URL (`http://127.0.0.1:3000/dashboard/<id>#refresh=300`) in a new browser tab.
+- **Missing or Deleted Metabase Dashboard / Stale Dashboard ID**: Restore idempotently without deleting PostgreSQL or Metabase volumes:
+  ```powershell
+  docker compose --profile provision run --rm metabase-provision
+  ```
+- **Expired Authentication / Missing Credentials in `/metabase`**: Verify `METABASE_EMAIL` and `METABASE_PASSWORD` in `.env`, sign in once at `http://127.0.0.1:3000`, and click **Refresh Status** in `/metabase`.
+- **Restarting Services Without Losing Data**: Run `docker compose up -d` (never run `docker compose down -v`, `docker volume prune`, or `docker system prune --volumes` on a stateful local environment).
+- **Security Audits (`pip-audit` & Trivy)**:
+  ```powershell
+  python -m pip_audit -r backend/requirements.txt --format json --output backend-pip-audit.json
+  trivy image --severity HIGH,CRITICAL --format json --output frontend-container-audit.json weather-web-frontend:1.0.0
+  ```
 - **Open-Meteo HTTP 429 / Transient Failure**: `fetch_open_meteo_with_metrics` makes at most three total HTTP attempts with exponential backoff, jitter and a bounded `Retry-After` delay. Wait a few minutes before re-triggering if rate-limited.
-- **Empty Metabase Tables**: Run `weather_master_pipeline_dag` and `weather_live_dag` first, then click **Admin → Databases → Weather Pipeline DB → Sync database schema now**.
+- **Empty Metabase Tables**: Run `weather_master_pipeline_dag` and `weather_live_dag` first, then run `docker compose --profile provision run --rm metabase-provision`.
 - **Metabase Pull Fails**: Run `docker pull metabase/metabase:v0.50.32`; if unavailable, update the tag in `docker-compose.yml`.
 - **Docker Compose Fails on Missing Env Vars**: Ensure `.env` exists and `POSTGRES_USER`, `POSTGRES_PASSWORD`, `AIRFLOW_ADMIN_PASSWORD`, and `AIRFLOW_FERNET_KEY` are set.
 - **Linux Permission Denied in `logs/`**: Run `sudo chown -R 50000:0 logs data` and `chmod -R u+rwX,g+rwX logs data`.
