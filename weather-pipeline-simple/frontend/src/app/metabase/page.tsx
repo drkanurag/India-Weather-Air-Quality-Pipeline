@@ -236,7 +236,9 @@ export default function MetabaseHubPage() {
               <BarChart3 className="w-4 h-4 text-[#8B5CF6]" /> Dashboard Cards
             </span>
             <span className="font-extrabold">
-              {status?.total_cards !== null && status?.total_cards !== undefined ? status.total_cards : "Unavailable"}
+              {status?.total_cards !== null && status?.total_cards !== undefined
+                ? `${status.total_cards} / ${status.expected_cards ?? 27}`
+                : "Unavailable"}
             </span>
           </div>
           <div className="p-3.5 rounded-xl bg-white/5 border border-[var(--border-subtle)] flex items-center justify-between">
@@ -261,6 +263,12 @@ export default function MetabaseHubPage() {
             <div className="flex items-center justify-between">
               <span className="text-[var(--text-muted)]">Discovered Dashboard ID</span>
               <span className="font-bold">{status?.dashboard_id ?? "Not yet verified"}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-[var(--text-muted)]">Query Verification</span>
+              <span className="font-bold">
+                {status?.query_verified ? "Verified" : "Pending / Unverified"}
+              </span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-[var(--text-muted)]">Last Checked</span>

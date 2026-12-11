@@ -3,6 +3,10 @@ logs/*
 !logs/.gitkeep
 data/*
 !data/.gitkeep
+runtime/*
+!runtime/metabase/
+runtime/metabase/*
+!runtime/metabase/.gitkeep
 __pycache__/
 *.pyc
 metabase/dashboard_metadata.json

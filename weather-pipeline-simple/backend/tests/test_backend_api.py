@@ -332,8 +332,29 @@ class BackendApiTests(unittest.TestCase):
                         r.raise_for_status = unittest.mock.MagicMock()
                         return r
 
+                    all_tables = {
+                        "weather_features_final",
+                        "weather_dashboard_latest",
+                        "city_risk_scores",
+                        "weather_7d_forecast",
+                        "city_pm25_forecasts",
+                        "city_environmental_anomalies",
+                    }
+                    valid_params = [
+                        {"id": "city-param"},
+                        {"id": "date-param"},
+                        {"id": "risk-cat-param"},
+                        {"id": "aqi-cat-param"},
+                    ]
+                    valid_dashcards = [
+                        {
+                            "id": i,
+                            "parameter_mappings": [{"parameter_id": fid} for fid in ("city-param", "date-param", "risk-cat-param", "aqi-cat-param")],
+                        }
+                        for i in range(27)
+                    ]
                     with (
-                        patch("app.metabase_service.get_existing_tables", return_value={"weather_features_final", "weather_dashboard_latest", "city_risk_scores"}),
+                        patch("app.metabase_service.get_existing_tables", return_value=all_tables),
                         patch("app.metabase_service.query_one", return_value={"cnt": 8}),
                         patch("app.metabase_service.httpx.Client") as mock_http,
                     ):
@@ -350,8 +371,8 @@ class BackendApiTests(unittest.TestCase):
                                     {"id": 7, "name": "India Environmental Intelligence Dashboard"},
                                 ],
                             ),
-                            make_resp(200, {"id": 7, "dashcards": [{"id": i} for i in range(27)], "parameters": [{"id": p} for p in range(4)], "enable_embedding": False}),
-                            make_resp(200, {"data": [{"id": 2, "name": "Weather Pipeline DB"}]}),
+                            make_resp(200, {"id": 7, "dashcards": valid_dashcards, "parameters": valid_params, "enable_embedding": False}),
+                            make_resp(200, {"data": [{"id": 2, "name": "Weather Pipeline DB", "details": {"user": "metabase_ro"}}]}),
                         ]
                         res = test_client.get("/api/v1/metabase/status?refresh=true")
                         self.assertEqual(res.status_code, 200)
@@ -395,6 +416,75 @@ class BackendApiTests(unittest.TestCase):
                         self.assertEqual(prov["dashboard_status"], "provisioning_required")
                         self.assertTrue(prov["stale_metadata_detected"])
                         self.assertIsNone(prov["dashboard_url"])
+
+                    # 4. Partially provisioned dashboard (5 cards, missing filters) -> degraded
+                    _clear_session_token()
+                    with (
+                        patch("app.metabase_service.get_existing_tables", return_value=all_tables),
+                        patch("app.metabase_service.query_one", return_value={"cnt": 8}),
+                        patch("app.metabase_service.httpx.Client") as mock_http,
+                    ):
+                        client = mock_http.return_value.__enter__.return_value
+                        client.post.return_value = make_resp(200, {"id": "tok3"})
+                        client.get.side_effect = [
+                            make_resp(200, {"status": "ok"}),
+                            make_resp(200, {"has-user-setup": True}),
+                            make_resp(200, [{"id": 2, "name": "India Environmental Intelligence Dashboard"}]),
+                            make_resp(200, {"id": 2, "dashcards": [{"id": i, "parameter_mappings": []} for i in range(5)], "parameters": [{"id": "city-param"}, {"id": "date-param"}]}),
+                            make_resp(200, {"data": [{"id": 2, "name": "Weather Pipeline DB", "details": {"user": "metabase_ro"}}]}),
+                        ]
+                        deg = get_metabase_status(get_settings())
+                        self.assertEqual(deg["dashboard_status"], "degraded")
+                        self.assertEqual(deg["missing_cards"], 22)
+                        self.assertEqual(deg["missing_filters"], 2)
+                        self.assertEqual(deg["missing_filter_mappings"], ["city-param", "date-param", "risk-cat-param", "aqi-cat-param"])
+
+                    # 5. Core 24 cards ready when optional tables are not populated + stale verification timestamp
+                    _clear_session_token()
+                    core_only_tables = {"weather_features_final", "weather_dashboard_latest", "city_risk_scores"}
+                    meta_file.write_text(
+                        json.dumps({
+                            "dashboard_id": 2,
+                            "dashboard_name": "India Environmental Intelligence Dashboard",
+                            "updated_at": "2020-01-01T00:00:00+00:00",
+                        }),
+                        encoding="utf-8",
+                    )
+                    with (
+                        patch("app.metabase_service.get_existing_tables", return_value=core_only_tables),
+                        patch("app.metabase_service.query_one", return_value={"cnt": 8}),
+                        patch("app.metabase_service.httpx.Client") as mock_http,
+                    ):
+                        client = mock_http.return_value.__enter__.return_value
+                        client.post.return_value = make_resp(200, {"id": "tok4"})
+                        client.get.side_effect = [
+                            make_resp(200, {"status": "ok"}),
+                            make_resp(200, {"has-user-setup": True}),
+                            make_resp(200, [{"id": 2, "name": "India Environmental Intelligence Dashboard"}]),
+                            make_resp(200, {"id": 2, "dashcards": valid_dashcards[:24], "parameters": valid_params}),
+                            make_resp(200, {"data": [{"id": 2, "name": "Weather Pipeline DB", "details": {"user": "metabase_ro"}}]}),
+                        ]
+                        core_ok = get_metabase_status(get_settings())
+                        self.assertEqual(core_ok["dashboard_status"], "ready")
+                        self.assertFalse(core_ok["optional_analytics_available"])
+                        self.assertEqual(core_ok["expected_cards"], 24)
+                        self.assertFalse(core_ok["query_verified"])
+
+                    # 6. Duplicate dashboard selection parity
+                    from app.metabase_service import select_dashboard
+                    dash_pool = [
+                        {"id": True, "name": "India Environmental Intelligence Dashboard"},
+                        {"id": 0, "name": "India Environmental Intelligence Dashboard"},
+                        {"id": 3, "name": "India Environmental Intelligence Dashboard", "archived": True},
+                        {"id": 4, "name": "India Environmental Intelligence Dashboard"},
+                        {"id": 9, "name": "India Environmental Intelligence Dashboard"},
+                        {"id": 12, "name": "Other Dashboard"},
+                    ]
+                    sel_pref, cnt = select_dashboard(dash_pool, "India Environmental Intelligence Dashboard", preferred_id=4)
+                    self.assertEqual(cnt, 2)
+                    self.assertEqual(sel_pref["id"], 4)
+                    sel_fallback, _ = select_dashboard(dash_pool, "India Environmental Intelligence Dashboard", preferred_id=99)
+                    self.assertEqual(sel_fallback["id"], 9)
                 finally:
                     get_settings.cache_clear()
                     _clear_session_token()

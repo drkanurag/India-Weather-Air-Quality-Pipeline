@@ -61,7 +61,7 @@ class Settings:
 
         self.metabase_email = os.environ.get("METABASE_EMAIL", "").strip()
         self.metabase_password = os.environ.get("METABASE_PASSWORD", "").strip()
-        default_meta_path = Path(__file__).resolve().parents[2] / "metabase" / "dashboard_metadata.json"
+        default_meta_path = Path(__file__).resolve().parents[2] / "runtime" / "metabase" / "dashboard_metadata.json"
         self.metabase_metadata_file = os.environ.get(
             "METABASE_METADATA_FILE", str(default_meta_path)
         ).strip()

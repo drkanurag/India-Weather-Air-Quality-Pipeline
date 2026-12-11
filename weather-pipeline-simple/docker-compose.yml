@@ -151,10 +151,10 @@ services:
       METABASE_REFRESH_SECONDS: ${METABASE_REFRESH_SECONDS:-300}
       METABASE_EMAIL: ${METABASE_EMAIL:-}
       METABASE_PASSWORD: ${METABASE_PASSWORD:-}
-      METABASE_METADATA_FILE: /app/metabase/dashboard_metadata.json
+      METABASE_METADATA_FILE: /app/runtime/metabase/dashboard_metadata.json
       BACKEND_CORS_ORIGINS: ${BACKEND_CORS_ORIGINS:-http://127.0.0.1:3001,http://localhost:3001}
     volumes:
-      - ./metabase:/app/metabase:ro
+      - ./runtime/metabase:/app/runtime/metabase:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5)"]
       interval: 15s
@@ -212,9 +212,9 @@ services:
       METABASE_PASSWORD: ${METABASE_PASSWORD:-}
       METABASE_ANALYTICS_USER: ${METABASE_ANALYTICS_USER:-metabase_ro}
       METABASE_ANALYTICS_PASSWORD: ${METABASE_ANALYTICS_PASSWORD:-}
-      METABASE_METADATA_FILE: /app/metabase/dashboard_metadata.json
+      METABASE_METADATA_FILE: /app/runtime/metabase/dashboard_metadata.json
     volumes:
-      - ./metabase:/app/metabase
+      - ./runtime/metabase:/app/runtime/metabase
     depends_on:
       postgres:
         condition: service_healthy

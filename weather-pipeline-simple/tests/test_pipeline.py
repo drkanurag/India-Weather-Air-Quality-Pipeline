@@ -1528,6 +1528,56 @@ class BrowserVerificationTests(unittest.TestCase):
         ):
             self.assertIn(shot, browser_verification.REQUIRED_SCREENSHOTS)
 
+        # Duplicate dashboard selection parity in setup_metabase
+        dash_pool = [
+            {"id": False, "name": "India Environmental Intelligence Dashboard"},
+            {"id": 2, "name": "India Environmental Intelligence Dashboard", "archived": True},
+            {"id": 5, "name": "India Environmental Intelligence Dashboard"},
+            {"id": 8, "name": "India Environmental Intelligence Dashboard"},
+        ]
+        sel, cnt = setup_metabase.select_dashboard(dash_pool, "India Environmental Intelligence Dashboard", preferred_id=5)
+        self.assertEqual(cnt, 2)
+        self.assertEqual(sel["id"], 5)
+        sel2, _ = setup_metabase.select_dashboard(dash_pool, "India Environmental Intelligence Dashboard", preferred_id=99)
+        self.assertEqual(sel2["id"], 8)
+
+    def test_airflow_pip_audit_policy_enforcement(self):
+        import check_airflow_pip_audit
+
+        policy = {
+            "exceptions": [
+                {
+                    "advisory_id": "PYSEC-2026-1",
+                    "package": "aiohttp",
+                    "installed_version": "3.9.5",
+                    "reason": "Pinned",
+                    "exposure": "Internal",
+                    "mitigation": "Loopback",
+                    "review_date": "2099-01-01",
+                }
+            ]
+        }
+        clean_report = {
+            "dependencies": [
+                {"name": "aiohttp", "version": "3.9.5", "vulns": [{"id": "PYSEC-2026-1", "fix_versions": ["3.13.4"]}]}
+            ]
+        }
+        ok, unapproved, _ = check_airflow_pip_audit.evaluate_airflow_audit(clean_report, policy)
+        self.assertTrue(ok)
+        self.assertEqual(unapproved, [])
+
+        bad_report = {
+            "dependencies": [
+                {"name": "aiohttp", "version": "3.9.5", "vulns": [{"id": "PYSEC-2026-NEW", "fix_versions": ["3.14.0"]}]}
+            ]
+        }
+        ok2, unapproved2, _ = check_airflow_pip_audit.evaluate_airflow_audit(bad_report, policy)
+        self.assertFalse(ok2)
+        self.assertEqual(len(unapproved2), 1)
+
+        with self.assertRaises(ValueError):
+            check_airflow_pip_audit.evaluate_airflow_audit({"dependencies": []}, policy)
+
 
 if __name__ == "__main__":
     unittest.main()

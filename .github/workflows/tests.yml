@@ -38,15 +38,11 @@ jobs:
           pip-audit --format json --output airflow-pip-audit.json
           rc=$?
           set -e
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          data = json.loads(Path("airflow-pip-audit.json").read_text(encoding="utf-8"))
-          assert isinstance(data, dict) and "dependencies" in data, "pip-audit failed to produce valid report"
-          vulns = sum(len(d.get("vulns", [])) for d in data["dependencies"])
-          print(f"Airflow pip-audit completed cleanly: {len(data['dependencies'])} packages scanned, {vulns} known advisories under Airflow 2.9.2 constraints")
-          PY
-          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+          if [ "$rc" -gt 1 ]; then
+            echo "pip-audit scanner execution failed (exit=$rc)"
+            exit "$rc"
+          fi
+          python scripts/check_airflow_pip_audit.py airflow-pip-audit.json security/airflow_audit_exceptions.json
 
       - name: Upload Airflow pip-audit report
         if: always()
@@ -227,7 +223,6 @@ jobs:
                   "METABASE_PUBLIC_URL=http://127.0.0.1:3000",
                   "METABASE_DASHBOARD_NAME=India Environmental Intelligence Dashboard",
                   "METABASE_REFRESH_SECONDS=300",
-                  "METABASE_AUTO_PROVISION=false",
                   "METABASE_EMAIL=ci-admin@weather-pipeline.local",
                   "METABASE_PASSWORD=CiMetabasePass2026!",
                   "BACKEND_CORS_ORIGINS=http://127.0.0.1:3001,http://localhost:3001",
@@ -239,11 +234,14 @@ jobs:
               encoding="utf-8",
           )
           PY
-          mkdir -p logs data data/raw data/quality data/features data/scores data/dashboard data/live data/kpis data/analytics
+          mkdir -p logs data data/raw data/quality data/features data/scores data/dashboard data/live data/kpis data/analytics runtime/metabase
           sudo chown -R "50000:$(id -g)" logs data
           sudo chmod -R ug+rwX,o+rX logs data
           sudo find logs data -type d -exec chmod g+s {} +
+          sudo chown 10003:10003 runtime/metabase
+          sudo chmod 755 runtime/metabase
           docker compose up --build -d
+          docker compose --profile provision build metabase-provision
           READY=0
           for i in $(seq 1 60); do
             if curl -sf http://127.0.0.1:8081/health >/dev/null && curl -sf http://127.0.0.1:3000/api/health >/dev/null && curl -sf http://127.0.0.1:8000/api/v1/health >/dev/null && curl -sf http://127.0.0.1:3001 >/dev/null; then
@@ -533,25 +531,32 @@ jobs:
           PY
           docker compose --profile provision run --rm metabase-provision
 
-      - name: Scan frontend container image with Trivy (fail on fixable HIGH/CRITICAL)
+      - name: Scan frontend container image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: weather-web-frontend:1.0.0
           format: json
           output: weather-pipeline-simple/frontend-container-audit.json
           severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+          exit-code: "0"
 
-      - name: Scan backend container image with Trivy (fail on fixable HIGH/CRITICAL)
+      - name: Scan backend container image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: weather-api-backend:1.0.0
           format: json
           output: weather-pipeline-simple/backend-container-audit.json
           severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+          exit-code: "0"
+
+      - name: Scan Metabase provisioning container image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: weather-metabase-provision:1.0.0
+          format: json
+          output: weather-pipeline-simple/metabase-provision-container-audit.json
+          severity: HIGH,CRITICAL
+          exit-code: "0"
 
       - name: Scan Airflow container image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -588,10 +593,45 @@ jobs:
           path: |
             weather-pipeline-simple/frontend-container-audit.json
             weather-pipeline-simple/backend-container-audit.json
+            weather-pipeline-simple/metabase-provision-container-audit.json
             weather-pipeline-simple/airflow-container-audit.json
             weather-pipeline-simple/postgres-container-audit.json
             weather-pipeline-simple/metabase-container-audit.json
           if-no-files-found: error
+
+      - name: Enforce container security policy on built application images
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          reports = {
+              "frontend": ("frontend-container-audit.json", True),
+              "backend": ("backend-container-audit.json", True),
+              "metabase-provision": ("metabase-provision-container-audit.json", True),
+              "airflow": ("airflow-container-audit.json", False),
+              "postgres": ("postgres-container-audit.json", False),
+              "metabase": ("metabase-container-audit.json", False),
+          }
+          failures = []
+          for label, (fname, enforce_fixable) in reports.items():
+              p = Path(fname)
+              assert p.exists(), f"Missing container audit report: {fname}"
+              data = json.loads(p.read_text(encoding="utf-8"))
+              results = data.get("Results") or []
+              fixable = []
+              unfixed = 0
+              for r in results:
+                  for v in r.get("Vulnerabilities") or []:
+                      if v.get("FixedVersion"):
+                          fixable.append(f"{v.get('PkgName')} ({v.get('VulnerabilityID')} -> {v.get('FixedVersion')})")
+                      else:
+                          unfixed += 1
+              print(f"[{label}] fixable_high_crit={len(fixable)} unfixed_high_crit={unfixed}")
+              if enforce_fixable and fixable:
+                  failures.append((label, fixable[:10]))
+          if failures:
+              raise SystemExit(f"Fixable HIGH/CRITICAL vulnerabilities in built images: {failures}")
+          PY
 
       - name: Capture automated Playwright screenshots and verify Metabase auto-refresh
         run: |

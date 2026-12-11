@@ -145,6 +145,14 @@ export interface MetabaseStatus {
   metabase_home_url: string;
   total_cards: number | null;
   total_filters: number | null;
+  expected_cards?: number;
+  expected_filters?: number;
+  missing_cards?: number | null;
+  missing_filters?: number | null;
+  missing_filter_mappings?: string[];
+  optional_analytics_available?: boolean;
+  query_verified?: boolean;
+  verification_timestamp?: string | null;
   refresh_seconds: number | null;
   embedding_available: boolean;
   stale_metadata_detected?: boolean;

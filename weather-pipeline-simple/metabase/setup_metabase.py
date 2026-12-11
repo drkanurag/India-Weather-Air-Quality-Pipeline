@@ -951,6 +951,72 @@ def upsert_card(base_url, token, existing_cards, spec):
     return saved
 
 
+def select_dashboard(dashboards, target_name, preferred_id=None):
+    matches = [
+        d
+        for d in dashboards
+        if isinstance(d, dict)
+        and not d.get("archived")
+        and d.get("name") == target_name
+        and isinstance(d.get("id"), int)
+        and not isinstance(d.get("id"), bool)
+        and d["id"] > 0
+    ]
+    if not matches:
+        return None, 0
+    if preferred_id is not None:
+        for d in matches:
+            if d["id"] == preferred_id:
+                return d, len(matches)
+    selected = max(matches, key=lambda d: d["id"])
+    return selected, len(matches)
+
+
+def read_preferred_dashboard_id(metadata_file, dashboard_name, pg_conn_kwargs=None):
+    if pg_conn_kwargs and pg_conn_kwargs.get("password"):
+        try:
+            import psycopg2
+
+            with psycopg2.connect(**pg_conn_kwargs) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = 'public' AND table_name = 'metabase_dashboard_metadata'
+                        )
+                        """
+                    )
+                    if cur.fetchone()[0]:
+                        cur.execute(
+                            """
+                            SELECT dashboard_id FROM metabase_dashboard_metadata
+                            WHERE dashboard_name = %s
+                            LIMIT 1
+                            """,
+                            (dashboard_name,),
+                        )
+                        row = cur.fetchone()
+                        if row and row[0]:
+                            return int(row[0])
+        except Exception:
+            pass
+
+    target = Path(metadata_file)
+    if target.exists():
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and data.get("dashboard_id")
+                and (not data.get("dashboard_name") or data.get("dashboard_name") == dashboard_name)
+            ):
+                return int(data["dashboard_id"])
+        except Exception:
+            pass
+    return None
+
+
 def persist_dashboard_metadata(
     metadata_file,
     dash_id,
@@ -972,68 +1038,76 @@ def persist_dashboard_metadata(
     }
     target = Path(metadata_file)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=str(target.parent),
-        prefix=".dashboard_metadata_",
-        suffix=".tmp",
-        delete=False,
-    ) as tmp:
-        json.dump(payload, tmp, indent=2)
-        tmp.write("\n")
-        tmp_path = Path(tmp.name)
-    os.replace(tmp_path, target)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=".dashboard_metadata_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(payload, tmp, indent=2)
+            tmp.write("\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
 
     if pg_conn_kwargs and pg_conn_kwargs.get("password"):
-        try:
-            import psycopg2
+        import psycopg2
+        from psycopg2 import sql
 
-            with psycopg2.connect(**pg_conn_kwargs) as conn:
-                with conn.cursor() as cur:
+        with psycopg2.connect(**pg_conn_kwargs) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS metabase_dashboard_metadata (
+                        dashboard_name TEXT PRIMARY KEY,
+                        dashboard_id INTEGER NOT NULL,
+                        total_cards INTEGER NOT NULL,
+                        total_filters INTEGER NOT NULL,
+                        refresh_seconds INTEGER NOT NULL,
+                        provisioning_status TEXT NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO metabase_dashboard_metadata
+                        (dashboard_name, dashboard_id, total_cards, total_filters,
+                         refresh_seconds, provisioning_status, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                    ON CONFLICT (dashboard_name) DO UPDATE SET
+                        dashboard_id = EXCLUDED.dashboard_id,
+                        total_cards = EXCLUDED.total_cards,
+                        total_filters = EXCLUDED.total_filters,
+                        refresh_seconds = EXCLUDED.refresh_seconds,
+                        provisioning_status = EXCLUDED.provisioning_status,
+                        updated_at = NOW();
+                    """,
+                    (
+                        dash_name,
+                        int(dash_id),
+                        int(total_cards),
+                        int(total_filters),
+                        int(refresh_seconds),
+                        "ready",
+                    ),
+                )
+                if ro_user:
                     cur.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS metabase_dashboard_metadata (
-                            dashboard_name TEXT PRIMARY KEY,
-                            dashboard_id INTEGER NOT NULL,
-                            total_cards INTEGER NOT NULL,
-                            total_filters INTEGER NOT NULL,
-                            refresh_seconds INTEGER NOT NULL,
-                            provisioning_status TEXT NOT NULL,
-                            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                        );
-                        """
-                    )
-                    cur.execute(
-                        """
-                        INSERT INTO metabase_dashboard_metadata
-                            (dashboard_name, dashboard_id, total_cards, total_filters,
-                             refresh_seconds, provisioning_status, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, NOW())
-                        ON CONFLICT (dashboard_name) DO UPDATE SET
-                            dashboard_id = EXCLUDED.dashboard_id,
-                            total_cards = EXCLUDED.total_cards,
-                            total_filters = EXCLUDED.total_filters,
-                            refresh_seconds = EXCLUDED.refresh_seconds,
-                            provisioning_status = EXCLUDED.provisioning_status,
-                            updated_at = NOW();
-                        """,
-                        (
-                            dash_name,
-                            int(dash_id),
-                            int(total_cards),
-                            int(total_filters),
-                            int(refresh_seconds),
-                            "ready",
-                        ),
-                    )
-                    if ro_user:
-                        cur.execute(
-                            f'GRANT SELECT ON metabase_dashboard_metadata TO "{ro_user}";'
+                        sql.SQL("GRANT SELECT ON metabase_dashboard_metadata TO {}").format(
+                            sql.Identifier(ro_user)
                         )
-                conn.commit()
-        except Exception as exc:
-            print(f"Note: could not persist metabase_dashboard_metadata to PostgreSQL ({exc})")
+                    )
+            conn.commit()
 
 
 def wait_for_metabase_health(base_url, wait_seconds=0):
@@ -1116,7 +1190,7 @@ def main():
     refresh_seconds = int(os.environ.get("METABASE_REFRESH_SECONDS", "300"))
     metadata_file = os.environ.get(
         "METABASE_METADATA_FILE",
-        str(project_dir / "metabase" / "dashboard_metadata.json"),
+        str(project_dir / "runtime" / "metabase" / "dashboard_metadata.json"),
     )
 
     email = os.environ.get("METABASE_EMAIL", "").strip()
@@ -1200,10 +1274,13 @@ def main():
     existing_cards = {card["name"]: card for card in all_cards if not card.get("archived")}
 
     dashboards = api_request(base_url, "GET", "/api/dashboard", token=token)
-    existing_dash = next(
-        (d for d in dashboards if not d.get("archived") and d.get("name") == dashboard_name),
-        None,
-    )
+    preferred_id = read_preferred_dashboard_id(metadata_file, dashboard_name, pg_conn_kwargs=pg_conn_kwargs)
+    existing_dash, match_count = select_dashboard(dashboards, dashboard_name, preferred_id=preferred_id)
+    if match_count > 1:
+        print(
+            f"WARNING: Found {match_count} active dashboards named '{dashboard_name}'. "
+            f"Selected dashboard id={existing_dash['id']}; archive extra duplicates manually in Metabase UI."
+        )
     params = dashboard_parameters()
     if existing_dash:
         dash_id = existing_dash["id"]
