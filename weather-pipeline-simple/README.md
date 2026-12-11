@@ -31,7 +31,7 @@ An end-to-end **daily batch** and **15-minute micro-batch** environmental analyt
 ---
 
 ## 1. Executive Summary
-The **India Weather and Air Quality Intelligence Pipeline** automates the collection, validation, transformation, risk scoring, KPI tracking, and visual reporting of meteorological and air-quality conditions across eight Indian metropolitan regions. It combines a 60-day historical daily batch workflow (`weather_master_pipeline_dag`) with a 15-minute intraday micro-batch polling workflow (`weather_live_dag`), backed by automated data quality gating (`weather_data_quality_dag`), PostgreSQL persistence, CSV snapshots, and a 23-card **India Environmental Intelligence Dashboard** in Metabase.
+The **India Weather and Air Quality Intelligence Pipeline** automates the collection, validation, transformation, risk scoring, KPI tracking, and visual reporting of meteorological and air-quality conditions across eight Indian metropolitan regions. It combines a configurable 90-day default historical daily batch workflow (`weather_master_pipeline_dag`) with a 15-minute intraday micro-batch polling workflow (`weather_live_dag`), backed by automated data quality gating (`weather_data_quality_dag`), PostgreSQL persistence, 13 CSV snapshots, and a 27-card **India Environmental Intelligence Dashboard** in Metabase.
 
 ## 2. Problem Statement & Business Objectives
 Urban weather and air quality fluctuate rapidly across Indian cities, yet raw meteorological and atmospheric feeds often arrive at different cadences, contain missing or out-of-range values, and lack an integrated daily summary for operations or academic decision-making.
@@ -44,7 +44,7 @@ Urban weather and air quality fluctuate rapidly across Indian cities, yet raw me
 - Deliver interactive self-service BI reporting with least-privilege read-only database access.
 
 ## 3. Project Scope & Business Use Cases
-- **Scope**: 8 configurable Indian cities (`config/cities.json`), 60-day hourly lookback + 15-minute live polling, automated DQ gating, historical & daily risk scoring, KPI reporting, optional 7-day forecast + Ridge PM2.5 prediction + anomaly detection, and Metabase BI.
+- **Scope**: 8 configurable Indian cities (`config/cities.json`), configurable 90-day default hourly lookback (`PIPELINE_HISTORICAL_DAYS`, 14–92 days) + 15-minute live polling, automated DQ gating, historical & daily risk scoring, KPI reporting, optional 7-day forecast + chronological ML/baseline PM2.5 selection + anomaly detection, and 27-card Metabase BI.
 - **Business Use Cases**:
   - **Campus & Outdoor Operations**: Monitor heat index (`apparent_temp_max`), heavy rain (`rain_sum_mm >= 20`), and high US AQI alerts.
   - **Urban Logistics & Workforce Planning**: Compare city-by-city weekly pollution intensity and live temperature curves.
@@ -223,7 +223,7 @@ Every CSV is date-stamped (`YYYY-MM-DD`) and written atomically via `file_store.
 ## 16. Optional Advanced Analytics
 `weather_forecast_analytics_dag` runs independently at `06:30 IST` (`0 1 * * *`) so any failure never affects the mandatory pipeline:
 - **7-Day Weather Forecast**: Fetches daily forecast variables from Open-Meteo (`weather_7d_forecast`, `is_forecast=True`).
-- **Lightweight ML PM2.5 Forecast**: Pure-NumPy Ridge regression trained on consecutive calendar dates (reindexed onto full daily dates after excluding days with `< 75%` completeness so `target_next_pm25` never leaks or skips across gaps), using seasonal `day_of_year` sin/cos encoding, surface pressure, cloud cover, and CO features; tunes regularization `alpha` inside the training split with a strict chronological 75%/25% train/test split, compared against persistence and 7-day moving average baselines (`MAE` & `RMSE` in `city_pm25_forecasts`). *Limitation: trained on 90 days per city without multi-year seasonal cycles.*
+- **Lightweight ML PM2.5 Forecast**: Evaluates pure-NumPy Ridge Regression (`alpha` in `1, 5, 20, 50, 100`) alongside Persistence, 7-day Moving Average, and Damped Persistence strictly on a chronological validation split (`val_rows`) after calendar reindexing and filtering incomplete days (`< 75%` completeness), refits the city-specific winning model on the development window, and evaluates once on an untouched 25% test holdout (`city_pm25_forecasts`). *Limitation: trained on 90 days per city without multi-year seasonal cycles.*
 - **Anomaly Detection**: Shifted 21-day rolling Median/MAD z-score flagging (`|z| >= 2.5` with variable-specific scale floors) on `pm25_mean`, `aqi_max`, `temp_max`, and `dust_max` (`city_environmental_anomalies`).
 
 ## 17. Installation & Docker Configuration (Windows / macOS / Linux)
@@ -286,7 +286,7 @@ RUN_LIVE_API_TESTS=1 python -m unittest discover -s tests -p "test_integration_a
 # 3. Live deployment integration tests (after starting Docker Compose & provisioning Metabase)
 RUN_DEPLOYMENT_TESTS=1 python -m unittest discover -s tests -p "test_integration_deployment.py" -v
 ```
-GitHub Actions (`.github/workflows/tests.yml`) runs three jobs: (1) `unit-tests` on Python 3.11 with Apache Airflow 2.9.2 (`constraints-3.11.txt`), (2) `postgres-integration-tests` against a real `postgres:15-alpine` service container (`test_integration_postgres.py`), and (3) `live-api-integration-tests` (`test_integration_api.py`). For genuine runtime evidence from the live deployment, see [`docs/EXECUTION_REPORT.md`](docs/EXECUTION_REPORT.md).
+GitHub Actions (`.github/workflows/tests.yml`) runs four jobs: (1) `unit-tests` on Python 3.11 with Apache Airflow 2.9.2 (`constraints-3.11.txt`), (2) `postgres-integration-tests` against a real `postgres:15-alpine` service container (`test_integration_postgres.py`), (3) `live-api-integration-tests` (`test_integration_api.py`), and (4) `docker-compose-deployment` spinning up the complete Docker Compose stack (PostgreSQL + Airflow + Metabase), executing all pipeline DAGs, provisioning Metabase, and running `test_integration_deployment.py` across all 13 CSVs, 27 cards, and 4 dashboard filters. For genuine runtime evidence and screenshots from the live deployment, see [`docs/EXECUTION_REPORT.md`](docs/EXECUTION_REPORT.md) and [`docs/screenshots/`](docs/screenshots/).
 
 ## 19. Troubleshooting Guide
 - **Open-Meteo HTTP 429 / Transient Failure**: `fetch_open_meteo_with_metrics` retries 3 times with exponential backoff. Wait a few minutes before re-triggering if rate-limited.
