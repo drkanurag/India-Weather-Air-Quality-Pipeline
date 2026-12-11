@@ -199,9 +199,16 @@ def append_to_postgres():
                 """
                 UPDATE pipeline_api_metrics
                 SET db_ingestion_success = TRUE,
-                    success = COALESCE(http_success, TRUE)
-                              AND COALESCE(parse_success, TRUE)
-                              AND COALESCE(validation_success, TRUE)
+                    processing_status = CASE
+                        WHEN COALESCE(http_success, FALSE)
+                         AND COALESCE(parse_success, FALSE)
+                         AND COALESCE(validation_success, FALSE)
+                        THEN 'SUCCESS'
+                        ELSE 'FAILED'
+                    END,
+                    success = COALESCE(http_success, FALSE)
+                              AND COALESCE(parse_success, FALSE)
+                              AND COALESCE(validation_success, FALSE)
                 WHERE dag_id = 'weather_live_dag'
                   AND recorded_at >= NOW() - INTERVAL '30 minutes'
                   AND db_ingestion_success IS NULL;
@@ -223,7 +230,9 @@ def append_to_postgres():
                 [
                     """
                     UPDATE pipeline_api_metrics
-                    SET db_ingestion_success = FALSE, success = FALSE
+                    SET db_ingestion_success = FALSE,
+                        processing_status = 'FAILED',
+                        success = FALSE
                     WHERE dag_id = 'weather_live_dag'
                       AND recorded_at >= NOW() - INTERVAL '30 minutes'
                       AND db_ingestion_success IS NULL;

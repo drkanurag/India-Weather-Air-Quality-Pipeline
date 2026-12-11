@@ -37,28 +37,34 @@ DEFAULT_ARGS = {
 
 
 def fetch_7d_weather_forecast():
-    payload, metric = fetch_open_meteo_with_metrics(
-        WEATHER_ENDPOINT,
-        {
-            "daily": ",".join(FORECAST_DAILY_VARS),
-            "forecast_days": 7,
-            "timezone": "Asia/Kolkata",
-        },
-        dataset_name="weather_7d_forecast",
-        mode="forecast",
-        dag_id="weather_forecast_analytics_dag",
-        task_id="fetch_7d_weather_forecast",
-    )
+    postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
+    try:
+        payload, metric = fetch_open_meteo_with_metrics(
+            WEATHER_ENDPOINT,
+            {
+                "daily": ",".join(FORECAST_DAILY_VARS),
+                "forecast_days": 7,
+                "timezone": "Asia/Kolkata",
+            },
+            dataset_name="weather_7d_forecast",
+            mode="forecast",
+            dag_id="weather_forecast_analytics_dag",
+            task_id="fetch_7d_weather_forecast",
+        )
+    except Exception as exc:
+        if getattr(exc, "api_metric", None):
+            try:
+                record_api_metrics(postgres, [exc.api_metric])
+            except Exception:
+                pass
+        raise
     try:
         forecast_df = parse_7d_weather_forecast(payload)
         metric = finalize_api_metric(metric, parse_success=True, validation_success=not forecast_df.empty)
     except Exception as exc:
         metric = finalize_api_metric(metric, parse_success=False, error_reason=str(exc))
-        postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
         record_api_metrics(postgres, [metric])
         raise
-
-    postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     cols = [
         "forecast_date",
         "city",
@@ -124,7 +130,9 @@ def run_pm25_forecast_and_anomalies():
                 is_forecast BOOLEAN NOT NULL,
                 model_name TEXT NOT NULL,
                 train_rows INTEGER NOT NULL,
+                val_rows INTEGER,
                 test_rows INTEGER NOT NULL,
+                validation_mae DOUBLE PRECISION,
                 model_mae DOUBLE PRECISION NOT NULL,
                 model_rmse DOUBLE PRECISION NOT NULL,
                 baseline_mae DOUBLE PRECISION NOT NULL,
@@ -133,6 +141,8 @@ def run_pm25_forecast_and_anomalies():
                 beats_baseline BOOLEAN NOT NULL,
                 PRIMARY KEY (forecast_date, city)
             );
+            ALTER TABLE city_pm25_forecasts ADD COLUMN IF NOT EXISTS val_rows INTEGER;
+            ALTER TABLE city_pm25_forecasts ADD COLUMN IF NOT EXISTS validation_mae DOUBLE PRECISION;
             ALTER TABLE city_pm25_forecasts ADD COLUMN IF NOT EXISTS baseline_7d_mae DOUBLE PRECISION;
             """,
             f"""
@@ -144,7 +154,9 @@ def run_pm25_forecast_and_anomalies():
                 persistence_baseline_pm25 = EXCLUDED.persistence_baseline_pm25,
                 model_name = EXCLUDED.model_name,
                 train_rows = EXCLUDED.train_rows,
+                val_rows = EXCLUDED.val_rows,
                 test_rows = EXCLUDED.test_rows,
+                validation_mae = EXCLUDED.validation_mae,
                 model_mae = EXCLUDED.model_mae,
                 model_rmse = EXCLUDED.model_rmse,
                 baseline_mae = EXCLUDED.baseline_mae,

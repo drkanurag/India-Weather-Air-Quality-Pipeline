@@ -277,10 +277,385 @@ def ist_today():
     return ist_now().date()
 
 
-def save_dataframe(dataframe, object_name):
-    """Write a DataFrame to a temporary CSV and copy it into the data store."""
+def build_csv_validation_specs():
+    """Return strict validation schemas and PostgreSQL mappings for all 13 CSV outputs."""
+    dashboard_cols = (
+        *FEATURE_COLUMNS,
+        "latitude",
+        "longitude",
+        "risk_score",
+        "risk_category",
+        "score_status",
+        "score_confidence",
+        "contributing_factors",
+    )
+    return {
+        "raw/weather_raw_": {
+            "table": "weather_raw_hourly",
+            "required_cols": ("observed_at", "city", *WEATHER_HOURLY_VARS),
+            "non_null_cols": ("observed_at", "city"),
+            "timestamp_cols": ("observed_at",),
+            "date_cols": (),
+            "numeric_cols": WEATHER_HOURLY_VARS,
+            "bool_cols": (),
+            "unique_keys": ("observed_at", "city"),
+            "match_mode": "subset_key",
+        },
+        "raw/airquality_raw_": {
+            "table": "air_quality_raw_hourly",
+            "required_cols": ("observed_at", "city", *AIR_QUALITY_HOURLY_VARS),
+            "non_null_cols": ("observed_at", "city"),
+            "timestamp_cols": ("observed_at",),
+            "date_cols": (),
+            "numeric_cols": AIR_QUALITY_HOURLY_VARS,
+            "bool_cols": (),
+            "unique_keys": ("observed_at", "city"),
+            "match_mode": "subset_key",
+        },
+        "quality/data_quality_report_": {
+            "table": "data_quality_reports",
+            "required_cols": (
+                "report_date",
+                "dataset_name",
+                "city",
+                "total_rows",
+                "complete_day_rows",
+                "expected_complete_day_rows",
+                "completeness_pct",
+                "missing_values_count",
+                "missing_dates_count",
+                "missing_observations_count",
+                "duplicate_records_count",
+                "ingestion_duplicates_detected",
+                "out_of_range_count",
+                "invalid_timestamp_count",
+                "future_timestamp_count",
+                "quality_status",
+            ),
+            "non_null_cols": ("report_date", "dataset_name", "city", "completeness_pct", "quality_status"),
+            "timestamp_cols": (),
+            "date_cols": ("report_date",),
+            "numeric_cols": ("total_rows", "completeness_pct", "duplicate_records_count", "out_of_range_count"),
+            "bool_cols": (),
+            "unique_keys": ("report_date", "dataset_name", "city"),
+            "match_mode": "latest_date_eq",
+            "db_date_col": "report_date",
+        },
+        "features/weather_features_": {
+            "table": "weather_features_final",
+            "required_cols": FEATURE_COLUMNS,
+            "non_null_cols": ("date", "city", "data_completeness_pct"),
+            "timestamp_cols": (),
+            "date_cols": ("date",),
+            "numeric_cols": ("temp_mean", "humidity_mean", "pm25_mean", "aqi_max", "data_completeness_pct"),
+            "bool_cols": (),
+            "unique_keys": ("date", "city"),
+            "match_mode": "exact_count_and_keys",
+        },
+        "scores/city_scores_": {
+            "table": "city_risk_scores",
+            "required_cols": (
+                "city",
+                "latitude",
+                "longitude",
+                "risk_score",
+                "risk_category",
+                "score_status",
+                "score_confidence",
+                "data_completeness_pct",
+                *SCORE_COMPONENT_COLUMNS,
+                "contributing_factors",
+                "score_date",
+                "run_date",
+            ),
+            "non_null_cols": ("city", "risk_category", "score_status", "score_confidence", "score_date", "run_date"),
+            "timestamp_cols": (),
+            "date_cols": ("score_date", "run_date"),
+            "numeric_cols": ("risk_score", "data_completeness_pct", *SCORE_COMPONENT_COLUMNS),
+            "bool_cols": (),
+            "unique_keys": ("city",),
+            "match_mode": "exact_count_and_keys",
+        },
+        "scores/city_score_history_": {
+            "table": "city_score_history",
+            "required_cols": (
+                "observation_date",
+                "run_date",
+                "city",
+                "risk_score",
+                "risk_category",
+                "score_status",
+                "score_confidence",
+                "data_completeness_pct",
+                *SCORE_COMPONENT_COLUMNS,
+                "contributing_factors",
+            ),
+            "non_null_cols": ("observation_date", "run_date", "city", "risk_category", "score_status"),
+            "timestamp_cols": (),
+            "date_cols": ("observation_date", "run_date"),
+            "numeric_cols": ("risk_score", "data_completeness_pct", *SCORE_COMPONENT_COLUMNS),
+            "bool_cols": (),
+            "unique_keys": ("observation_date", "city"),
+            "match_mode": "exact_count_and_keys",
+        },
+        "dashboard/weather_dashboard_latest_": {
+            "table": "weather_dashboard_latest",
+            "required_cols": dashboard_cols,
+            "non_null_cols": ("date", "city", "risk_category", "score_status"),
+            "timestamp_cols": (),
+            "date_cols": ("date",),
+            "numeric_cols": ("temp_mean", "pm25_mean", "aqi_max", "risk_score", "data_completeness_pct"),
+            "bool_cols": (),
+            "unique_keys": ("city",),
+            "match_mode": "exact_count_and_keys",
+        },
+        "dashboard/weather_dashboard_top_risk_": {
+            "table": "weather_dashboard_top_risk_cities",
+            "required_cols": dashboard_cols,
+            "non_null_cols": ("date", "city", "risk_score", "risk_category"),
+            "timestamp_cols": (),
+            "date_cols": ("date",),
+            "numeric_cols": ("risk_score", "aqi_max"),
+            "bool_cols": (),
+            "unique_keys": ("city",),
+            "match_mode": "exact_count_and_keys",
+        },
+        "kpis/pipeline_kpis_": {
+            "table": "pipeline_kpi_metrics",
+            "required_cols": ("run_date", "kpi_name", "actual_value", "target_value", "unit", "source_table", "formula", "kpi_status"),
+            "non_null_cols": ("run_date", "kpi_name", "target_value", "unit", "kpi_status"),
+            "timestamp_cols": (),
+            "date_cols": ("run_date",),
+            "numeric_cols": ("actual_value", "target_value"),
+            "bool_cols": (),
+            "unique_keys": ("run_date", "kpi_name"),
+            "match_mode": "latest_date_eq",
+            "db_date_col": "run_date",
+        },
+        "live/weather_live_": {
+            "table": "weather_live_readings",
+            "required_cols": (
+                "observed_at",
+                "weather_observed_at",
+                "air_quality_observed_at",
+                "timestamp_diff_minutes",
+                "is_stale_or_mismatched",
+                "sync_status",
+                "invalid_values_count",
+                "city",
+                *WEATHER_CURRENT_VARS,
+                *AIR_QUALITY_CURRENT_VARS,
+            ),
+            "non_null_cols": ("observed_at", "weather_observed_at", "is_stale_or_mismatched", "sync_status", "city"),
+            "timestamp_cols": ("observed_at", "weather_observed_at"),
+            "date_cols": (),
+            "numeric_cols": ("timestamp_diff_minutes", "invalid_values_count", *WEATHER_CURRENT_VARS, *AIR_QUALITY_CURRENT_VARS),
+            "bool_cols": ("is_stale_or_mismatched",),
+            "unique_keys": ("observed_at", "city"),
+            "match_mode": "live_latest_ist_day",
+        },
+        "analytics/weather_7d_forecast_": {
+            "table": "weather_7d_forecast",
+            "required_cols": (
+                "forecast_date",
+                "city",
+                "latitude",
+                "longitude",
+                "temperature_2m_max",
+                "temperature_2m_min",
+                "apparent_temperature_max",
+                "precipitation_sum",
+                "wind_speed_10m_max",
+                "is_forecast",
+                "fetched_at",
+            ),
+            "non_null_cols": ("forecast_date", "city", "latitude", "longitude", "is_forecast", "fetched_at"),
+            "timestamp_cols": ("fetched_at",),
+            "date_cols": ("forecast_date",),
+            "numeric_cols": ("latitude", "longitude", "temperature_2m_max", "temperature_2m_min"),
+            "bool_cols": ("is_forecast",),
+            "unique_keys": ("forecast_date", "city"),
+            "match_mode": "exact_count_and_keys",
+        },
+        "analytics/pm25_forecasts_": {
+            "table": "city_pm25_forecasts",
+            "required_cols": (
+                "forecast_date",
+                "based_on_date",
+                "city",
+                "predicted_pm25",
+                "persistence_baseline_pm25",
+                "is_forecast",
+                "model_name",
+                "train_rows",
+                "val_rows",
+                "test_rows",
+                "validation_mae",
+                "model_mae",
+                "model_rmse",
+                "baseline_mae",
+                "baseline_rmse",
+                "baseline_7d_mae",
+                "beats_baseline",
+            ),
+            "non_null_cols": ("forecast_date", "based_on_date", "city", "predicted_pm25", "is_forecast", "model_name"),
+            "timestamp_cols": (),
+            "date_cols": ("forecast_date", "based_on_date"),
+            "numeric_cols": ("predicted_pm25", "persistence_baseline_pm25", "model_mae", "model_rmse", "baseline_mae"),
+            "bool_cols": ("is_forecast", "beats_baseline"),
+            "unique_keys": ("forecast_date", "city"),
+            "match_mode": "exact_count_and_keys",
+        },
+        "analytics/environmental_anomalies_": {
+            "table": "city_environmental_anomalies",
+            "required_cols": (
+                "date",
+                "city",
+                "metric_name",
+                "observed_value",
+                "baseline_mean",
+                "baseline_std",
+                "z_score",
+                "anomaly_direction",
+            ),
+            "non_null_cols": ("date", "city", "metric_name", "observed_value", "z_score", "anomaly_direction"),
+            "timestamp_cols": (),
+            "date_cols": ("date",),
+            "numeric_cols": ("observed_value", "baseline_mean", "baseline_std", "z_score"),
+            "bool_cols": (),
+            "unique_keys": ("date", "city", "metric_name"),
+            "match_mode": "exact_count_and_keys",
+        },
+    }
+
+
+def resolve_csv_spec(object_name):
+    """Return matching CSV validation specification for a given output object path."""
+    normalized = str(object_name).replace("\\", "/")
+    specs = build_csv_validation_specs()
+    for prefix, spec in specs.items():
+        if normalized.startswith(prefix):
+            return spec
+    return None
+
+
+def validate_csv_dataframe(dataframe, object_name):
+    """Validate CSV structure, non-null keys, timestamps, finite numeric types, booleans, and uniqueness."""
     if dataframe is None or dataframe.empty:
-        raise ValueError(f"Refusing to export empty CSV for {object_name}")
+        raise ValueError(f"Refusing to export or accept empty CSV for {object_name}")
+
+    spec = resolve_csv_spec(object_name)
+    if spec is None:
+        return {"rows": len(dataframe), "columns": len(dataframe.columns), "spec_matched": False}
+
+    missing_cols = [col for col in spec["required_cols"] if col not in dataframe.columns]
+    if missing_cols:
+        raise ValueError(f"CSV {object_name} is missing required columns: {missing_cols}")
+
+    for col in spec["non_null_cols"]:
+        null_cnt = int(dataframe[col].isna().sum())
+        if null_cnt > 0:
+            raise ValueError(f"CSV {object_name} has {null_cnt} null values in mandatory column '{col}'")
+
+    for col in spec["timestamp_cols"]:
+        parsed = pd.to_datetime(dataframe[col], utc=True, errors="coerce")
+        invalid_cnt = int((dataframe[col].notna() & parsed.isna()).sum())
+        if invalid_cnt > 0:
+            raise ValueError(f"CSV {object_name} has {invalid_cnt} unparseable timestamps in '{col}'")
+
+    for col in spec["date_cols"]:
+        parsed = pd.to_datetime(dataframe[col], errors="coerce")
+        invalid_cnt = int((dataframe[col].notna() & parsed.isna()).sum())
+        if invalid_cnt > 0:
+            raise ValueError(f"CSV {object_name} has {invalid_cnt} unparseable dates in '{col}'")
+
+    for col in spec["numeric_cols"]:
+        if col not in dataframe.columns:
+            continue
+        raw_series = dataframe[col]
+        num = pd.to_numeric(raw_series, errors="coerce")
+        bad_cast = int((raw_series.notna() & num.isna()).sum())
+        inf_cnt = int(np.isinf(num.dropna()).sum()) if not num.dropna().empty else 0
+        if bad_cast > 0 or inf_cnt > 0:
+            raise ValueError(f"CSV {object_name} column '{col}' has non-numeric={bad_cast} or infinite={inf_cnt} values")
+
+    for col in spec["bool_cols"]:
+        vals = dataframe[col].dropna().astype(str).str.lower()
+        bad_bool = int((~vals.isin(["true", "false", "1", "0"])).sum())
+        if bad_bool > 0:
+            raise ValueError(f"CSV {object_name} column '{col}' has {bad_bool} invalid boolean values")
+
+    key_cols = list(spec["unique_keys"])
+    dup_cnt = int(dataframe.duplicated(subset=key_cols).sum())
+    if dup_cnt > 0:
+        raise ValueError(f"CSV {object_name} has {dup_cnt} duplicate primary-key rows on {key_cols}")
+
+    return {"rows": len(dataframe), "columns": len(dataframe.columns), "spec_matched": True, "table": spec["table"]}
+
+
+def verify_csv_file_against_postgres(csv_path, object_name, connection):
+    """Validate an exported CSV on disk and verify row/key/value consistency against PostgreSQL."""
+    df = pd.read_csv(csv_path)
+    info = validate_csv_dataframe(df, object_name)
+    spec = resolve_csv_spec(object_name)
+    if spec is None:
+        return info
+
+    table = spec["table"]
+    mode = spec["match_mode"]
+    key_cols = list(spec["unique_keys"])
+
+    if mode == "exact_count_and_keys":
+        db_df = pd.read_sql_query(f"SELECT {', '.join(key_cols)} FROM {table}", connection)
+        if len(df) != len(db_df):
+            raise ValueError(f"Row count mismatch for {object_name}: csv={len(df)} db={len(db_df)}")
+        csv_keys = {tuple(str(v)[:10] if c in spec["date_cols"] else str(v) for c, v in zip(key_cols, row)) for row in df[key_cols].itertuples(index=False, name=None)}
+        db_keys = {tuple(str(v)[:10] if c in spec["date_cols"] else str(v) for c, v in zip(key_cols, row)) for row in db_df[key_cols].itertuples(index=False, name=None)}
+        if csv_keys != db_keys:
+            raise ValueError(f"Key set mismatch between CSV {object_name} and PostgreSQL table {table}")
+    elif mode == "latest_date_eq":
+        dcol = spec["db_date_col"]
+        db_df = pd.read_sql_query(
+            f"SELECT {', '.join(key_cols)} FROM {table} WHERE {dcol} = (SELECT MAX({dcol}) FROM {table})",
+            connection,
+        )
+        if len(df) != len(db_df):
+            raise ValueError(f"Latest-slice row count mismatch for {object_name}: csv={len(df)} db={len(db_df)}")
+    elif mode == "live_latest_ist_day":
+        db_df = pd.read_sql_query(
+            f"""
+            SELECT observed_at, city
+            FROM {table}
+            WHERE (observed_at AT TIME ZONE 'Asia/Kolkata')::date = (
+                SELECT MAX((observed_at AT TIME ZONE 'Asia/Kolkata')::date) FROM {table}
+            )
+            """,
+            connection,
+        )
+        if len(df) != len(db_df):
+            raise ValueError(f"Live IST-day row count mismatch for {object_name}: csv={len(df)} db={len(db_df)}")
+    elif mode == "subset_key":
+        db_cnt = int(pd.read_sql_query(f"SELECT COUNT(*) AS n FROM {table}", connection)["n"].iloc[0])
+        if len(df) > db_cnt:
+            raise ValueError(f"Raw CSV {object_name} exceeds DB rows: csv={len(df)} db={db_cnt}")
+        min_ts = pd.to_datetime(df["observed_at"], utc=True).min().isoformat()
+        max_ts = pd.to_datetime(df["observed_at"], utc=True).max().isoformat()
+        db_window_cnt = int(
+            pd.read_sql_query(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE observed_at BETWEEN %s::timestamptz AND %s::timestamptz",
+                connection,
+                params=(min_ts, max_ts),
+            )["n"].iloc[0]
+        )
+        if db_window_cnt < len(df):
+            raise ValueError(f"Raw DB window {min_ts}..{max_ts} missing CSV rows for {object_name}: csv={len(df)} db_window={db_window_cnt}")
+
+    return {**info, "db_verified": True}
+
+
+def save_dataframe(dataframe, object_name):
+    """Validate schema/types/timestamps, write to a temporary CSV, and copy into data store."""
+    validate_csv_dataframe(dataframe, object_name)
     file_descriptor, local_path = tempfile.mkstemp(suffix=".csv")
     os.close(file_descriptor)
     try:
@@ -399,7 +774,8 @@ def fetch_open_meteo_with_metrics(
             "parse_success": None,
             "validation_success": None,
             "db_ingestion_success": None,
-            "success": True,
+            "processing_status": "PENDING",
+            "success": False,
             "duration_ms": duration_ms,
             "records_fetched": len(payload),
             "error_reason": None,
@@ -427,6 +803,7 @@ def fetch_open_meteo_with_metrics(
             "parse_success": False,
             "validation_success": False,
             "db_ingestion_success": False,
+            "processing_status": "FAILED",
             "success": False,
             "duration_ms": duration_ms,
             "records_fetched": 0,
@@ -468,7 +845,15 @@ def finalize_api_metric(
         updated.get("validation_success"),
         updated.get("db_ingestion_success"),
     ]
-    updated["success"] = bool(updated.get("http_success")) and all(flag is not False for flag in stage_flags)
+    if any(flag is False for flag in stage_flags):
+        updated["processing_status"] = "FAILED"
+        updated["success"] = False
+    elif all(flag is True for flag in stage_flags):
+        updated["processing_status"] = "SUCCESS"
+        updated["success"] = True
+    else:
+        updated["processing_status"] = "PENDING"
+        updated["success"] = False
     return updated
 
 
@@ -501,6 +886,9 @@ def record_api_metrics(postgres_hook, metrics):
             frame[stage_col] = frame["success"] if stage_col == "http_success" else None
         frame[stage_col] = frame[stage_col].map(_to_nullable_bool).astype("object")
     frame["success"] = frame["success"].astype(bool)
+    if "processing_status" not in frame.columns:
+        frame["processing_status"] = np.where(frame["success"], "SUCCESS", "FAILED")
+    frame["processing_status"] = frame["processing_status"].fillna("PENDING").astype(str)
     frame["duration_ms"] = pd.to_numeric(
         frame["duration_ms"] if "duration_ms" in frame.columns else pd.Series([np.nan] * len(frame)),
         errors="coerce",
@@ -531,6 +919,7 @@ def record_api_metrics(postgres_hook, metrics):
         "parse_success",
         "validation_success",
         "db_ingestion_success",
+        "processing_status",
         "success",
         "duration_ms",
         "records_fetched",
@@ -552,6 +941,7 @@ def record_api_metrics(postgres_hook, metrics):
             parse_success BOOLEAN,
             validation_success BOOLEAN,
             db_ingestion_success BOOLEAN,
+            processing_status TEXT NOT NULL DEFAULT 'PENDING',
             success BOOLEAN NOT NULL,
             duration_ms DOUBLE PRECISION,
             records_fetched INTEGER NOT NULL,
@@ -564,6 +954,23 @@ def record_api_metrics(postgres_hook, metrics):
         ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS parse_success BOOLEAN;
         ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS validation_success BOOLEAN;
         ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS db_ingestion_success BOOLEAN;
+        ALTER TABLE pipeline_api_metrics ADD COLUMN IF NOT EXISTS processing_status TEXT NOT NULL DEFAULT 'PENDING';
+        UPDATE pipeline_api_metrics
+        SET processing_status = CASE
+                WHEN COALESCE(http_success, FALSE)
+                 AND COALESCE(parse_success, FALSE)
+                 AND COALESCE(validation_success, FALSE)
+                 AND COALESCE(db_ingestion_success, FALSE)
+                THEN 'SUCCESS'
+                WHEN http_success IS FALSE
+                  OR parse_success IS FALSE
+                  OR validation_success IS FALSE
+                  OR db_ingestion_success IS FALSE
+                THEN 'FAILED'
+                ELSE 'PENDING'
+            END
+        WHERE processing_status = 'PENDING'
+          AND (db_ingestion_success IS NOT NULL OR success IS FALSE);
         CREATE INDEX IF NOT EXISTS idx_pipeline_api_metrics_time
             ON pipeline_api_metrics (recorded_at DESC, dataset_name);
         """,
@@ -576,6 +983,7 @@ def record_api_metrics(postgres_hook, metrics):
             parse_success = COALESCE(EXCLUDED.parse_success, pipeline_api_metrics.parse_success),
             validation_success = COALESCE(EXCLUDED.validation_success, pipeline_api_metrics.validation_success),
             db_ingestion_success = COALESCE(EXCLUDED.db_ingestion_success, pipeline_api_metrics.db_ingestion_success),
+            processing_status = EXCLUDED.processing_status,
             success = EXCLUDED.success,
             duration_ms = EXCLUDED.duration_ms,
             records_fetched = EXCLUDED.records_fetched,
@@ -1727,6 +2135,7 @@ def compute_kpis_from_frames(
     run_date=None,
     cities=None,
     db_duplicate_count=None,
+    db_duplicate_check_failed=False,
     historical_days=None,
     now_ist=None,
     dq_config=DEFAULT_DQ_CONFIG,
@@ -1745,19 +2154,26 @@ def compute_kpis_from_frames(
     expected_city_count = len(expected_city_names)
 
     if api_metrics_df is not None and not api_metrics_df.empty:
-        stage_series = api_metrics_df["success"].astype(bool).copy()
-        for col in ("http_success", "parse_success", "validation_success", "db_ingestion_success"):
-            if col in api_metrics_df.columns:
-                # NULL means the stage was not applicable; explicit False means stage failed.
-                stage_series = stage_series & (api_metrics_df[col] != False)  # noqa: E712
-        api_success_pct = round(float(stage_series.mean() * 100.0), 2)
+        eval_df = api_metrics_df
+        if "processing_status" in eval_df.columns:
+            terminal = eval_df[eval_df["processing_status"].isin(["SUCCESS", "FAILED"])]
+        else:
+            terminal = eval_df
+        if terminal.empty:
+            api_success_pct = np.nan
+        else:
+            stage_series = terminal["success"].astype(bool).copy()
+            for col in ("http_success", "parse_success", "validation_success", "db_ingestion_success"):
+                if col in terminal.columns:
+                    # All 4 stages must be True (neither False nor NULL) to count as terminal end-to-end success.
+                    stage_series = stage_series & (terminal[col] == True)  # noqa: E712
+            api_success_pct = round(float(stage_series.mean() * 100.0), 2)
     else:
         api_success_pct = np.nan
 
     if dq_reports_df is not None and not dq_reports_df.empty:
-        hourly_completeness = round(
-            float(pd.to_numeric(dq_reports_df["completeness_pct"], errors="coerce").mean()), 2
-        )
+        comp_series = pd.to_numeric(dq_reports_df["completeness_pct"], errors="coerce").dropna()
+        hourly_completeness = round(float(comp_series.mean()), 2) if not comp_series.empty else np.nan
         dq_db_dups = int(
             pd.to_numeric(dq_reports_df["duplicate_records_count"], errors="coerce").fillna(0).sum()
         )
@@ -1765,9 +2181,11 @@ def compute_kpis_from_frames(
         hourly_completeness = np.nan
         dq_db_dups = None
 
-    # Keep DB duplicate count strictly separate from source/ingestion duplicates so we never double-count
-    # or conflate cleaned API payload duplicates with PostgreSQL duplicate records.
-    if db_duplicate_count is not None:
+    # Keep DB duplicate count strictly separate from source/ingestion duplicates, and report
+    # NO_DATA (NaN) if the DB duplicate check failed rather than falling back to 0.
+    if db_duplicate_check_failed:
+        duplicate_records = np.nan
+    elif db_duplicate_count is not None:
         duplicate_records = float(db_duplicate_count)
     elif dq_db_dups is not None:
         duplicate_records = float(dq_db_dups)
