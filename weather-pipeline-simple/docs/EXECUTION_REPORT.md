@@ -5,18 +5,20 @@ Recorded from the live Docker Compose stack (`weather-airflow-simple:2.9.2`, `po
 ## 1. Docker Compose Stack & Image Verification
 - `postgres` (`postgres:15-alpine`): Healthy (`127.0.0.1:5433->5432`)
 - `airflow-webserver` (`weather-airflow-simple:2.9.2`): Healthy (`127.0.0.1:8081->8080`, `metadatabase=healthy`, `scheduler=healthy`)
-- `airflow-scheduler` (`weather-airflow-simple:2.9.2`): Active (`LocalExecutor`)
-- `metabase` (`metabase/metabase:v0.50.32`): Healthy (`127.0.0.1:3000->3000`, `{"status":"ok"}`, `report-timezone=Asia/Kolkata`)
+- `airflow-scheduler` (`weather-airflow-simple:2.9.2`): Active (`LocalExecutor`, all 7 DAGs unpaused and passing)
+- `metabase` (`metabase/metabase:v0.50.32`): Healthy (`127.0.0.1:3000->3000`, `{"status":"ok"}`, `report-timezone=Asia/Kolkata`, read-only `metabase_ro` connection)
 
-## 2. Live Pipeline Execution Reports (`pipeline_execution_reports`)
+## 2. Live Pipeline Execution Reports (`pipeline_execution_reports` & `pipeline_api_metrics`)
 | Timestamp (IST) | DAG ID | Task ID | Status | Records Processed | Details |
 |---|---|---|---|---:|---|
-| 2026-12-11 02:13:10 | `weather_forecast_analytics_dag` | `export_analytics_csv` | `SUCCESS` | 333 | `forecast_7d=56 pm25_ml=8 anomalies=269` |
-| 2026-12-11 02:09:01 | `weather_scoring_dag` | `load_and_export` | `SUCCESS` | 728 | `scores=8 history=720 kpis=8` |
-| 2026-12-11 02:08:26 | `weather_features_dag` | `load_and_export` | `SUCCESS` | 720 | `distinct_dates=90 cities=8` |
-| 2026-12-11 02:07:52 | `weather_data_quality_dag` | `evaluate_api_and_build_report` | `SUCCESS` | 16 | `weather=PASS aq=PASS api_7d_pct=100.0` |
-| 2026-12-11 02:07:27 | `weather_ingestion_dag` | `load_to_postgres` | `SUCCESS` | 34,608 | `weather_rows=17304 aq_rows=17304 source_dups=0` |
-| 2026-12-11 02:07:24 | `weather_live_dag` | `append_to_postgres` | `SUCCESS` | 8 | `stale_or_mismatched=0` |
+| 2026-12-11 09:53:29 | `weather_live_dag` | `append_to_postgres` | `SUCCESS` | 8 | `stale_or_mismatched=0` |
+| 2026-12-11 09:51:07 | `weather_scoring_dag` | `load_and_export` | `SUCCESS` | 728 | `scores=8 history=720 kpis=8` |
+| 2026-12-11 09:50:33 | `weather_features_dag` | `load_and_export` | `SUCCESS` | 720 | `distinct_dates=90 cities=8` |
+| 2026-12-11 09:49:58 | `weather_data_quality_dag` | `evaluate_api_and_build_report` | `SUCCESS` | 16 | `weather=PASS aq=PASS api_7d_pct=100.0` |
+| 2026-12-11 09:49:32 | `weather_forecast_analytics_dag` | `export_analytics_csv` | `SUCCESS` | 332 | `forecast_7d=56 pm25_ml=8 anomalies=268` |
+| 2026-12-11 09:49:31 | `weather_ingestion_dag` | `load_to_postgres` | `SUCCESS` | 34,720 | `weather_rows=17360 aq_rows=17360 source_dups=0` |
+
+Stage-level API telemetry (`pipeline_api_metrics`): all recent batch and live ingestion datasets (`weather_hourly`, `air_quality_hourly`, `weather_live`, `air_quality_live`, `weather_7d_forecast`) recorded terminal `processing_status = 'SUCCESS'` with `http_success = True`, `parse_success = True`, `validation_success = True`, and `db_ingestion_success = True`.
 
 ## 3. Measured Technical KPIs (`pipeline_kpi_metrics`)
 | KPI | Actual Value | Target Value | Status |
@@ -24,40 +26,61 @@ Recorded from the live Docker Compose stack (`weather-airflow-simple:2.9.2`, `po
 | `api_ingestion_success_rate_pct` | 100.0 | >= 99.0 | `MET` |
 | `hourly_data_completeness_pct` | 100.0 | >= 95.0 | `MET` |
 | `cities_monitored_pct` | 100.0 | 100.0 | `MET` |
-| `live_polling_interval_minutes` | 4.59 | <= 15.0 | `MET` |
+| `live_polling_interval_minutes` | 4.45 | <= 15.0 | `MET` |
 | `live_timestamp_sync_health_pct` | 100.0 | >= 95.0 | `MET` |
 | `duplicate_database_records` | 0.0 | 0.0 | `MET` |
 | `daily_risk_score_coverage_cities` | 8.0 | 8.0 | `MET` |
 | `historical_data_coverage_days` | 90.0 | 90.0 | `MET` |
 
-## 4. City Risk Scores & ML Baseline Benchmark (`city_risk_scores`, `city_pm25_forecasts`)
-| City | Risk Score (0–9) | Risk Category | Completeness (%) | Predicted Next PM2.5 | Persistence Baseline | Ridge MAE | Persistence MAE | Beats Baseline |
-|---|---:|---|---:|---:|---:|---:|---:|---|
-| Kolkata | 5 | High | 100.0 | 109.44 | 121.41 | 22.67 | 23.49 | `True` |
-| Mumbai | 5 | High | 100.0 | 57.06 | 57.66 | 13.27 | 12.34 | `False` |
-| Chennai | 3 | Moderate | 100.0 | 37.14 | 38.04 | 22.83 | 8.59 | `False` |
-| Delhi | 3 | Moderate | 100.0 | 78.00 | 58.09 | 27.25 | 22.77 | `False` |
-| Hyderabad | 3 | Moderate | 100.0 | 48.30 | 49.19 | 8.28 | 8.45 | `True` |
-| Ahmedabad | 2 | Low | 100.0 | 48.51 | 50.17 | 11.60 | 7.71 | `False` |
-| Bengaluru | 2 | Low | 100.0 | 26.70 | 27.98 | 10.42 | 7.87 | `False` |
-| Pune | 2 | Low | 100.0 | 47.85 | 52.77 | 7.74 | 8.68 | `True` |
+## 4. City Risk Scores & Chronological ML Model Selection (`city_risk_scores`, `city_pm25_forecasts`)
+| City | Risk Score (0–9) | Risk Category | Selected Model | Val MAE | Untouched Test MAE | Persistence Test MAE | 7d MA Test MAE | Predicted Next PM2.5 | Beats Baselines |
+|---|---:|---|---|---:|---:|---:|---:|---:|---|
+| Kolkata | 5 | High | `persistence` | 24.75 | 23.62 | 23.62 | 53.74 | 118.68 | `False` |
+| Mumbai | 5 | High | `damped_persistence` | 6.77 | 11.94 | 12.21 | 15.32 | 53.43 | `True` |
+| Chennai | 3 | Moderate | `damped_persistence` | 10.02 | 9.42 | 8.56 | 18.26 | 38.61 | `False` |
+| Delhi | 3 | Moderate | `persistence` | 21.96 | 23.10 | 23.10 | 36.30 | 65.32 | `False` |
+| Hyderabad | 3 | Moderate | `damped_persistence` | 8.72 | 8.01 | 8.53 | 11.91 | 46.99 | `True` |
+| Ahmedabad | 2 | Low | `damped_persistence` | 6.63 | 7.13 | 7.72 | 7.98 | 48.26 | `True` |
+| Bengaluru | 2 | Low | `persistence` | 5.00 | 7.86 | 7.86 | 14.56 | 28.36 | `False` |
+| Pune | 2 | Low | `damped_persistence` | 5.81 | 8.54 | 8.84 | 10.98 | 52.97 | `True` |
 
-## 5. All 13 Verified CSV Output Files (`data/`)
+## 5. All 13 Verified CSV Output Files (`data/`) & Metabase Filter Verification
+All 13 CSV outputs passed schema, timestamp/date parsing, non-null primary keys, numeric finiteness, boolean validity, uniqueness, and PostgreSQL parity checks (`verify_csv_file_against_postgres`):
+
 | Category | CSV File | Size (Bytes) |
 |---|---|---:|
-| Raw Weather | `raw/weather_raw_2026-12-11.csv` | 1,198,561 |
-| Raw Air Quality | `raw/airquality_raw_2026-12-11.csv` | 1,332,673 |
+| Raw Weather | `raw/weather_raw_2026-12-11.csv` | 1,202,398 |
+| Raw Air Quality | `raw/airquality_raw_2026-12-11.csv` | 1,337,058 |
 | Data Quality | `quality/data_quality_report_2026-12-11.csv` | 1,792 |
-| Daily Features | `features/weather_features_2026-12-11.csv` | 254,637 |
-| Risk Scores | `scores/city_scores_2026-12-11.csv` | 1,270 |
+| Daily Features | `features/weather_features_2026-12-11.csv` | 254,666 |
+| Risk Scores | `scores/city_scores_2026-12-11.csv` | 1,267 |
 | Score History | `scores/city_score_history_2026-12-11.csv` | 68,588 |
-| Dashboard Snapshot | `dashboard/weather_dashboard_latest_2026-12-11.csv` | 3,781 |
-| Top Risk Cities | `dashboard/weather_dashboard_top_risk_2026-12-11.csv` | 2,548 |
+| Dashboard Snapshot | `dashboard/weather_dashboard_latest_2026-12-11.csv` | 3,810 |
+| Top Risk Cities | `dashboard/weather_dashboard_top_risk_2026-12-11.csv` | 2,612 |
 | Technical KPIs | `kpis/pipeline_kpis_2026-12-11.csv` | 1,315 |
-| Live Readings | `live/weather_live_2026-12-11.csv` | 5,062 |
-| 7d Forecast *(Optional)* | `analytics/weather_7d_forecast_2026-12-11.csv` | 5,544 |
-| ML PM2.5 Forecast *(Optional)* | `analytics/pm25_forecasts_2026-12-11.csv` | 1,177 |
-| MAD Anomalies *(Optional)* | `analytics/environmental_anomalies_2026-12-11.csv` | 14,452 |
+| Live Readings | `live/weather_live_2026-12-11.csv` | 9,793 |
+| 7d Forecast *(Optional)* | `analytics/weather_7d_forecast_2026-12-11.csv` | 5,545 |
+| ML PM2.5 Forecast *(Optional)* | `analytics/pm25_forecasts_2026-12-11.csv` | 1,256 |
+| MAD Anomalies *(Optional)* | `analytics/environmental_anomalies_2026-12-11.csv` | 14,396 |
 
-## 6. Screenshot Capture Status
-Browser UI screenshots could not be captured automatically from this environment because Chrome DevTools remote debugging (`chrome://inspect/#remote-debugging`) is not enabled on the host browser and Playwright/Selenium are not installed. All 27 Metabase dashboard cards and dashboard Field Filters were verified directly against the live Metabase v0.50.32 REST API (`/api/card/<id>/query` and `/api/dashboard/2/dashcard/<dc_id>/card/<cid>/query`).
+- **Metabase Verification (`metabase_ro`)**: All **27 dashboard cards** returned `status = completed`, and all **4 Field Filters** (`City`, `Date range`, `Environmental risk category`, `AQI category`) passed individually across every mapped dashcard via `/api/dashboard/2/dashcard/<dc_id>/card/<card_id>/query`.
+
+## 6. Genuine Screenshots (Airflow 2.9.2 & Metabase v0.50.32)
+
+### Apache Airflow 2.9.2 — All 7 Active DAGs
+![Airflow 7 Active DAGs](screenshots/airflow_dags_overview.png)
+
+### Apache Airflow 2.9.2 — Master Pipeline Trigger Chain (`weather_master_pipeline_dag`)
+![Airflow Master DAG Grid](screenshots/airflow_master_dag_runs.png)
+
+### Metabase Dashboard — 8 KPI Summary Cards & Top Risk Visualisations
+![Metabase Dashboard KPIs & Top Charts](screenshots/metabase_dashboard_kpis_top.png)
+
+### Metabase Dashboard — Live Monitoring, PM2.5/PM10, Scatter, Rainfall & Weekly Matrix
+![Metabase Dashboard Mid Section](screenshots/metabase_dashboard_analytics_mid.png)
+
+### Metabase Dashboard — Data Quality, KPI Scorecard, Live Sync Freshness & India Map
+![Metabase Dashboard DQ, Geo & 7d Forecast](screenshots/metabase_dashboard_dq_geo_ml.png)
+
+### Metabase Dashboard — India Geo Map, 7-Day Forecast, Next-Day PM2.5 & MAD Anomalies
+![Metabase Dashboard Geo, ML & Anomalies](screenshots/metabase_dashboard_ml_anomalies.png)

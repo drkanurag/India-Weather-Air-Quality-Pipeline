@@ -297,7 +297,7 @@ def compute_pipeline_kpis():
 
     api_df = _safe_query(
         """
-        SELECT recorded_at, dag_id, dataset_name, success,
+        SELECT recorded_at, dag_id, dataset_name, processing_status, success,
                http_success, parse_success, validation_success, db_ingestion_success
         FROM pipeline_api_metrics
         WHERE recorded_at >= NOW() - INTERVAL '7 days'
@@ -334,6 +334,7 @@ def compute_pipeline_kpis():
         live_df,
         run_date=today,
         db_duplicate_count=db_dups,
+        db_duplicate_check_failed=(db_dups is None),
         now_ist=now,
     )
     cols = [

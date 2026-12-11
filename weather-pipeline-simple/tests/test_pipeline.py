@@ -55,6 +55,7 @@ from pipeline_utils import (  # noqa: E402
     synchronize_live_readings,
     upsert_table,
     validate_and_clean_live_frame,
+    validate_csv_dataframe,
     validate_hourly_dataset,
 )
 from setup_metabase import (  # noqa: E402
@@ -113,9 +114,16 @@ class PipelineUtilsTests(unittest.TestCase):
                 WEATHER_ENDPOINT, {"hourly": "temperature_2m"}, dataset_name="weather_hourly"
             )
             self.assertEqual(len(payload), 8)
-            self.assertTrue(metric["success"])
+            self.assertTrue(metric["http_success"])
+            self.assertEqual(metric["processing_status"], "PENDING")
+            self.assertFalse(metric["success"])
             self.assertEqual(metric["http_status"], 200)
             self.assertEqual(metric["records_fetched"], 8)
+            finalized = finalize_api_metric(
+                metric, parse_success=True, validation_success=True, db_ingestion_success=True
+            )
+            self.assertEqual(finalized["processing_status"], "SUCCESS")
+            self.assertTrue(finalized["success"])
 
         mock_err = MagicMock()
         mock_err.status_code = 400
@@ -570,9 +578,27 @@ class PipelineUtilsTests(unittest.TestCase):
                 get_historical_lookback_days()
 
         base_metric = {"http_success": True, "parse_success": True, "validation_success": True}
+        pending_db = finalize_api_metric(base_metric)
+        self.assertFalse(pending_db["success"])
+        self.assertEqual(pending_db["processing_status"], "PENDING")
+
         failed_db = finalize_api_metric(base_metric, db_ingestion_success=False, error_reason="DB write failed")
         self.assertFalse(failed_db["success"])
+        self.assertEqual(failed_db["processing_status"], "FAILED")
         self.assertFalse(failed_db["db_ingestion_success"])
+
+        ok_metric = finalize_api_metric(base_metric, db_ingestion_success=True)
+        self.assertTrue(ok_metric["success"])
+        self.assertEqual(ok_metric["processing_status"], "SUCCESS")
+
+        # Incomplete PENDING metrics must not be counted as successful API ingestion runs.
+        pending_only = pd.DataFrame(
+            [{"processing_status": "PENDING", "http_success": True, "parse_success": True, "validation_success": True, "db_ingestion_success": None, "success": False}]
+        )
+        pending_kpis = compute_kpis_from_frames(
+            pending_only, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        ).set_index("kpi_name")
+        self.assertEqual(pending_kpis.loc["api_ingestion_success_rate_pct", "kpi_status"], "NO_DATA")
 
     def test_scoring_dag_failed_duplicate_check_returns_none_not_zero(self):
         import weather_scoring_dag as wsd
@@ -581,9 +607,12 @@ class PipelineUtilsTests(unittest.TestCase):
         bad_hook.get_pandas_df.side_effect = RuntimeError("PostgreSQL connection refused")
         self.assertIsNone(wsd._count_direct_db_duplicates(bad_hook))
 
+        # Even if dq_reports_df exists with 0, db_duplicate_check_failed=True MUST report NO_DATA (NaN).
+        dq_ok = pd.DataFrame({"completeness_pct": [99.0], "duplicate_records_count": [0]})
         kpis = compute_kpis_from_frames(
-            pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame(),
+            pd.DataFrame(), dq_ok, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(),
             db_duplicate_count=None,
+            db_duplicate_check_failed=True,
         ).set_index("kpi_name")
         self.assertEqual(kpis.loc["duplicate_database_records", "kpi_status"], "NO_DATA")
         self.assertTrue(pd.isna(kpis.loc["duplicate_database_records", "actual_value"]))
@@ -612,6 +641,29 @@ class PipelineUtilsTests(unittest.TestCase):
                 self.assertTrue(Path(out_path).exists())
                 loaded = pd.read_csv(out_path)
                 self.assertEqual(loaded.loc[0, "city"], "Delhi")
+
+        # Strict CSV validator catches missing columns, bad dates, inf values, and duplicate keys.
+        bad_anom = pd.DataFrame(
+            [
+                {
+                    "date": "not-a-date",
+                    "city": "Delhi",
+                    "metric_name": "pm25_mean",
+                    "observed_value": np.inf,
+                    "baseline_mean": 40.0,
+                    "baseline_std": 5.0,
+                    "z_score": 3.0,
+                    "anomaly_direction": "HIGH",
+                }
+            ]
+        )
+        with self.assertRaises(ValueError):
+            validate_csv_dataframe(bad_anom, "analytics/environmental_anomalies_2026-12-11.csv")
+
+        good_anom = bad_anom.copy()
+        good_anom["date"] = "2026-12-10"
+        good_anom["observed_value"] = 95.0
+        self.assertTrue(validate_csv_dataframe(good_anom, "analytics/environmental_anomalies_2026-12-11.csv")["spec_matched"])
 
     def test_kpi_calculation_accuracy(self):
         api_df = pd.DataFrame(
@@ -812,6 +864,16 @@ class PipelineUtilsTests(unittest.TestCase):
         ml_preds = forecast_pm25_next_day(hist_df)
         self.assertEqual(len(ml_preds), 1)
         self.assertTrue(ml_preds.iloc[0]["is_forecast"])
+        self.assertGreater(int(ml_preds.iloc[0]["val_rows"]), 0)
+        self.assertIn(
+            ml_preds.iloc[0]["model_name"],
+            {
+                "persistence",
+                "moving_avg_7d",
+                "damped_persistence",
+                *(f"ridge_np_alpha_{a}" for a in (1, 5, 20, 50, 100)),
+            },
+        )
 
         anomalies = detect_environmental_anomalies(hist_df)
         self.assertFalse(anomalies.empty)

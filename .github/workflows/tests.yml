@@ -94,3 +94,125 @@ jobs:
         env:
           RUN_LIVE_API_TESTS: "1"
         run: python -m unittest discover -s tests -p "test_integration_api.py" -v
+
+  docker-compose-deployment:
+    needs: [unit-tests, postgres-integration-tests]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: weather-pipeline-simple
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 for deployment & Metabase API verification
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install host test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy psycopg2-binary requests cryptography
+
+      - name: Prepare .env, permissions, and start Docker Compose stack
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from cryptography.fernet import Fernet
+          Path(".env").write_text(
+              "\n".join([
+                  "POSTGRES_USER=airflow",
+                  "POSTGRES_PASSWORD=ci_pg_password_2026",
+                  "AIRFLOW_ADMIN_PASSWORD=ci_admin_password_2026",
+                  f"AIRFLOW_FERNET_KEY={Fernet.generate_key().decode()}",
+                  "METABASE_ANALYTICS_USER=metabase_ro",
+                  "METABASE_ANALYTICS_PASSWORD=ci_ro_password_2026",
+                  "METABASE_URL=http://127.0.0.1:3000",
+                  "METABASE_EMAIL=ci-admin@weather-pipeline.local",
+                  "METABASE_PASSWORD=CiMetabasePass2026!",
+                  "PIPELINE_HISTORICAL_DAYS=90",
+                  "PIPELINE_ALERTS_ENABLED=false",
+              ]) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          mkdir -p logs data data/raw data/quality data/features data/scores data/dashboard data/live data/kpis data/analytics
+          sudo chown -R "50000:$(id -g)" logs data
+          sudo chmod -R ug+rwX,o+rX logs data
+          sudo find logs data -type d -exec chmod g+s {} +
+          docker compose up --build -d
+          READY=0
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8081/health >/dev/null && curl -sf http://127.0.0.1:3000/api/health >/dev/null; then
+              echo "Airflow & Metabase healthy at attempt ${i}"
+              READY=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "Services failed to become healthy within 300s"
+            docker compose ps
+            docker compose logs --tail=60
+            exit 1
+          fi
+          curl -sf http://127.0.0.1:8081/health
+          curl -sf http://127.0.0.1:3000/api/health
+
+      - name: Execute Airflow DAGs and provision Metabase dashboard
+        run: |
+          LIVE_TS_1=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
+          docker exec airflow-scheduler airflow dags test weather_live_dag "$LIVE_TS_1"
+          sleep 2
+          EXEC_DATE=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
+          for dag_id in weather_live_dag weather_ingestion_dag weather_data_quality_dag weather_features_dag weather_scoring_dag weather_forecast_analytics_dag; do
+            docker exec airflow-scheduler airflow dags test "$dag_id" "$EXEC_DATE"
+          done
+          sudo chmod -R a+rX logs data
+          python - <<'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+          env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines() if "=" in line and not line.startswith("#"))
+          props = json.loads(urllib.request.urlopen("http://127.0.0.1:3000/api/session/properties").read().decode())
+          tok = props.get("setup-token")
+          if tok:
+              req = urllib.request.Request(
+                  "http://127.0.0.1:3000/api/setup",
+                  data=json.dumps({
+                      "token": tok,
+                      "user": {"first_name": "CI", "last_name": "Admin", "email": env["METABASE_EMAIL"], "password": env["METABASE_PASSWORD"]},
+                      "prefs": {"site_name": "CI Weather BI", "allow_tracking": False},
+                  }).encode(),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              urllib.request.urlopen(req, timeout=30).read()
+          PY
+          python metabase/setup_metabase.py
+
+      - name: Wait for background scheduler runs and verify live deployment tests
+        env:
+          RUN_DEPLOYMENT_TESTS: "1"
+        run: |
+          for i in $(seq 1 30); do
+            ACTIVE=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT COUNT(*) FROM dag_run WHERE state IN ('queued', 'running');" 2>/dev/null || echo "0")
+            if [ "${ACTIVE:-0}" = "0" ]; then
+              break
+            fi
+            echo "Waiting for ${ACTIVE} active scheduler run(s) to finish..."
+            sleep 3
+          done
+          python -m unittest discover -s tests -p "test_integration_deployment.py" -v
+
+      - name: Print service logs on failure
+        if: failure()
+        run: |
+          docker compose ps
+          docker compose logs --tail=50
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: |
+          docker compose down -v
+          sudo chown -R "$(id -u):$(id -g)" logs data || true

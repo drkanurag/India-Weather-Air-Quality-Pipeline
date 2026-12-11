@@ -51,14 +51,18 @@ AQ_RAW_SCHEMA = (
 )
 
 
-def _record_failure_metric(metric):
+def _record_metric_safe(metric):
     if not metric:
         return
     try:
         postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
         record_api_metrics(postgres, [metric])
     except Exception as db_exc:
-        LOGGER.warning("Could not record failed API metric: %s", db_exc)
+        LOGGER.warning("Could not record API stage telemetry: %s", db_exc)
+
+
+def _record_failure_metric(metric):
+    _record_metric_safe(metric)
 
 
 def _serialize_metric(metric):
@@ -107,6 +111,7 @@ def fetch_weather_hourly():
         _record_failure_metric(metric)
         raise ValueError("Open-Meteo returned no hourly weather rows")
     metric = finalize_api_metric(metric, validation_success=True)
+    _record_metric_safe(metric)
     csv_path = save_dataframe(dataframe, f"raw/weather_raw_{today}.csv")
     LOGGER.info(
         "Weather ingestion staged rows=%s lookback_days=%s source_duplicates_removed=%s csv=%s",
@@ -158,6 +163,7 @@ def fetch_air_quality_hourly():
         _record_failure_metric(metric)
         raise ValueError("Open-Meteo returned no hourly air-quality rows")
     metric = finalize_api_metric(metric, validation_success=True)
+    _record_metric_safe(metric)
     csv_path = save_dataframe(dataframe, f"raw/airquality_raw_{today}.csv")
     LOGGER.info(
         "Air-quality ingestion staged rows=%s lookback_days=%s source_duplicates_removed=%s csv=%s",

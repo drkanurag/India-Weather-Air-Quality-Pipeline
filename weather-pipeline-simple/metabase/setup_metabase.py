@@ -708,17 +708,17 @@ def card_definitions(db_id, field_ids, available_tables=None):
                         "    SELECT DATE_TRUNC('week', MAX(date))::date AS current_week\n"
                         "    FROM weather_features_final\n"
                         ")\n"
-                        "SELECT f.city,\n"
-                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '21 days' THEN f.aqi_max END)::numeric, 1) AS week_3_ago_aqi,\n"
-                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '14 days' THEN f.aqi_max END)::numeric, 1) AS week_2_ago_aqi,\n"
-                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week - INTERVAL '7 days' THEN f.aqi_max END)::numeric, 1) AS last_week_aqi,\n"
-                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', f.date)::date = a.current_week THEN f.aqi_max END)::numeric, 1) AS current_week_aqi,\n"
-                        "       ROUND(AVG(f.aqi_max)::numeric, 1) AS overall_avg_max_us_aqi\n"
-                        "FROM weather_features_final AS f\n"
-                        "CROSS JOIN weekly_anchor AS a\n"
+                        "SELECT weather_features_final.city,\n"
+                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', weather_features_final.date)::date = weekly_anchor.current_week - INTERVAL '21 days' THEN weather_features_final.aqi_max END)::numeric, 1) AS week_3_ago_aqi,\n"
+                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', weather_features_final.date)::date = weekly_anchor.current_week - INTERVAL '14 days' THEN weather_features_final.aqi_max END)::numeric, 1) AS week_2_ago_aqi,\n"
+                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', weather_features_final.date)::date = weekly_anchor.current_week - INTERVAL '7 days' THEN weather_features_final.aqi_max END)::numeric, 1) AS last_week_aqi,\n"
+                        "       ROUND(AVG(CASE WHEN DATE_TRUNC('week', weather_features_final.date)::date = weekly_anchor.current_week THEN weather_features_final.aqi_max END)::numeric, 1) AS current_week_aqi,\n"
+                        "       ROUND(AVG(weather_features_final.aqi_max)::numeric, 1) AS overall_avg_max_us_aqi\n"
+                        "FROM weather_features_final\n"
+                        "CROSS JOIN weekly_anchor\n"
                         "WHERE 1=1 [[AND {{city}}]] [[AND {{date_range}}]] [[AND {{aqi_category}}]]\n"
-                        "GROUP BY f.city\n"
-                        "ORDER BY overall_avg_max_us_aqi DESC NULLS LAST, f.city;"
+                        "GROUP BY weather_features_final.city\n"
+                        "ORDER BY overall_avg_max_us_aqi DESC NULLS LAST, weather_features_final.city;"
                     ),
                     "template-tags": {
                         "city": _city_tag("piv-city", "weather_features_final", field_ids),
@@ -887,7 +887,7 @@ def card_definitions(db_id, field_ids, available_tables=None):
                 "native": {
                     "query": (
                         "SELECT forecast_date, city, predicted_pm25, persistence_baseline_pm25,\n"
-                        "       model_name, model_mae, baseline_mae, baseline_7d_mae, beats_baseline\n"
+                        "       model_name, validation_mae, model_mae, baseline_mae, baseline_7d_mae, beats_baseline\n"
                         "FROM city_pm25_forecasts\n"
                         "WHERE forecast_date = (SELECT MAX(forecast_date) FROM city_pm25_forecasts)\n"
                         "ORDER BY predicted_pm25 DESC;"
@@ -978,11 +978,16 @@ def main():
         print(f"Note: could not set report-timezone via API ({exc}); set Asia/Kolkata in Admin -> Settings.")
 
     db_id = ensure_database(base_url, token, pg_user, pg_password)
+    optional_tables = {"weather_7d_forecast", "city_pm25_forecasts", "city_environmental_anomalies"}
     field_ids = None
     available_tables = set()
     for attempt in range(5):
         try:
             field_ids, available_tables = lookup_metadata_index(base_url, token, db_id)
+            if not optional_tables.issubset(available_tables) and attempt < 2:
+                time.sleep(3)
+                api_request(base_url, "POST", f"/api/database/{db_id}/sync_schema", token=token)
+                continue
             break
         except RuntimeError:
             if attempt == 4:

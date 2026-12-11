@@ -66,30 +66,41 @@ def _predict_ridge(X, weights, mean, std):
     return Z_aug @ weights
 
 
-def _select_alpha(X_train, y_train, candidates=(1.0, 5.0, 20.0, 50.0)):
-    """Select Ridge regularization alpha using a strict chronological sub-split inside train."""
-    if len(X_train) < 15:
-        return candidates[1]
-    val_start = max(int(len(X_train) * 0.8), 10)
-    if val_start >= len(X_train):
-        return candidates[1]
-    sub_X_tr, sub_y_tr = X_train[:val_start], y_train[:val_start]
-    sub_X_va, sub_y_va = X_train[val_start:], y_train[val_start:]
+def _select_city_model(dev_df, feature_cols, alphas=(1.0, 5.0, 20.0, 50.0, 100.0)):
+    """Select the best city model strictly on a chronological validation slice inside dev_df."""
+    val_idx = max(int(len(dev_df) * 0.75), 8)
+    if val_idx >= len(dev_df) - 1:
+        val_idx = max(len(dev_df) - max(len(dev_df) // 4, 2), 6)
+    if val_idx >= len(dev_df):
+        return "persistence", None, float("nan"), 0
 
-    best_alpha = candidates[1]
-    best_mae = float("inf")
-    for alpha in candidates:
+    sub_train = dev_df.iloc[:val_idx]
+    sub_val = dev_df.iloc[val_idx:]
+    sub_X_tr = sub_train[feature_cols].to_numpy(dtype=float)
+    sub_y_tr = sub_train["target_next_pm25"].to_numpy(dtype=float)
+    sub_X_va = sub_val[feature_cols].to_numpy(dtype=float)
+    sub_y_va = sub_val["target_next_pm25"].to_numpy(dtype=float)
+
+    candidates = []
+    for alpha in alphas:
         w, m, s = _fit_ridge(sub_X_tr, sub_y_tr, alpha=alpha)
         preds = np.maximum(0.0, _predict_ridge(sub_X_va, w, m, s))
         mae = float(np.mean(np.abs(sub_y_va - preds)))
-        if mae < best_mae:
-            best_mae = mae
-            best_alpha = alpha
-    return best_alpha
+        candidates.append((mae, f"ridge_np_alpha_{int(alpha)}", alpha))
+
+    pers_preds = sub_val["baseline_pred"].to_numpy(dtype=float)
+    ma7_preds = sub_val["baseline_7d_pred"].to_numpy(dtype=float)
+    damped_preds = np.maximum(0.0, 0.75 * pers_preds + 0.25 * ma7_preds)
+    candidates.append((float(np.mean(np.abs(sub_y_va - pers_preds))), "persistence", None))
+    candidates.append((float(np.mean(np.abs(sub_y_va - ma7_preds))), "moving_avg_7d", None))
+    candidates.append((float(np.mean(np.abs(sub_y_va - damped_preds))), "damped_persistence", None))
+
+    best_val_mae, best_name, best_alpha = min(candidates, key=lambda item: item[0])
+    return best_name, best_alpha, round(float(best_val_mae), 2), int(len(sub_val))
 
 
 def forecast_pm25_next_day(features_df, min_rows=20, cities=None):
-    """Time-aware next-day PM2.5 Ridge forecast per city compared against persistence and 7d baselines."""
+    """City-wise chronological model selection (Ridge vs baselines) with untouched test evaluation."""
     if features_df is None or features_df.empty:
         return pd.DataFrame()
 
@@ -140,6 +151,8 @@ def forecast_pm25_next_day(features_df, min_rows=20, cities=None):
         train = valid.iloc[:split_idx]
         test = valid.iloc[split_idx:]
 
+        selected_name, chosen_alpha, val_mae, val_rows = _select_city_model(train, active_cols)
+
         X_train = train[active_cols].to_numpy(dtype=float)
         y_train = train["target_next_pm25"].to_numpy(dtype=float)
         X_test = test[active_cols].to_numpy(dtype=float)
@@ -147,9 +160,15 @@ def forecast_pm25_next_day(features_df, min_rows=20, cities=None):
         baseline_test = test["baseline_pred"].to_numpy(dtype=float)
         baseline_7d_test = test["baseline_7d_pred"].to_numpy(dtype=float)
 
-        chosen_alpha = _select_alpha(X_train, y_train)
-        weights, mean, std = _fit_ridge(X_train, y_train, alpha=chosen_alpha)
-        preds_test = np.maximum(0.0, _predict_ridge(X_test, weights, mean, std))
+        if selected_name.startswith("ridge_np_alpha_"):
+            weights, mean, std = _fit_ridge(X_train, y_train, alpha=chosen_alpha)
+            preds_test = np.maximum(0.0, _predict_ridge(X_test, weights, mean, std))
+        elif selected_name == "persistence":
+            preds_test = baseline_test
+        elif selected_name == "moving_avg_7d":
+            preds_test = baseline_7d_test
+        else:
+            preds_test = np.maximum(0.0, 0.75 * baseline_test + 0.25 * baseline_7d_test)
 
         model_mae = float(np.mean(np.abs(y_test - preds_test)))
         model_rmse = float(np.sqrt(np.mean((y_test - preds_test) ** 2)))
@@ -157,13 +176,22 @@ def forecast_pm25_next_day(features_df, min_rows=20, cities=None):
         baseline_rmse = float(np.sqrt(np.mean((y_test - baseline_test) ** 2)))
         baseline_7d_mae = float(np.mean(np.abs(y_test - baseline_7d_test)))
 
-        # Refit on all labeled history up to latest complete day before predicting tomorrow.
-        X_all = valid[active_cols].to_numpy(dtype=float)
-        y_all = valid["target_next_pm25"].to_numpy(dtype=float)
-        final_w, final_mean, final_std = _fit_ridge(X_all, y_all, alpha=chosen_alpha)
-        next_pred = float(
-            np.maximum(0.0, _predict_ridge(latest_row[active_cols].to_numpy(dtype=float), final_w, final_mean, final_std)[0])
-        )
+        # Refit only the selected model architecture on labeled history up to latest complete day.
+        if selected_name.startswith("ridge_np_alpha_"):
+            X_all = valid[active_cols].to_numpy(dtype=float)
+            y_all = valid["target_next_pm25"].to_numpy(dtype=float)
+            final_w, final_mean, final_std = _fit_ridge(X_all, y_all, alpha=chosen_alpha)
+            next_pred = float(
+                np.maximum(0.0, _predict_ridge(latest_row[active_cols].to_numpy(dtype=float), final_w, final_mean, final_std)[0])
+            )
+        elif selected_name == "persistence":
+            next_pred = float(latest_row["baseline_pred"].iloc[0])
+        elif selected_name == "moving_avg_7d":
+            next_pred = float(latest_row["baseline_7d_pred"].iloc[0])
+        else:
+            next_pred = float(
+                np.maximum(0.0, 0.75 * float(latest_row["baseline_pred"].iloc[0]) + 0.25 * float(latest_row["baseline_7d_pred"].iloc[0]))
+            )
 
         last_date = pd.to_datetime(latest_row["date"].iloc[0]).date()
         coords = city_lookup.get(city_name, {})
@@ -177,9 +205,11 @@ def forecast_pm25_next_day(features_df, min_rows=20, cities=None):
                 "predicted_pm25": round(next_pred, 2),
                 "persistence_baseline_pm25": round(float(latest_row["pm25_mean"].iloc[0]), 2),
                 "is_forecast": True,
-                "model_name": f"ridge_np_alpha_{int(chosen_alpha)}",
+                "model_name": selected_name,
                 "train_rows": int(len(train)),
+                "val_rows": int(val_rows),
                 "test_rows": int(len(test)),
+                "validation_mae": None if np.isnan(val_mae) else val_mae,
                 "model_mae": round(model_mae, 2),
                 "model_rmse": round(model_rmse, 2),
                 "baseline_mae": round(baseline_mae, 2),
