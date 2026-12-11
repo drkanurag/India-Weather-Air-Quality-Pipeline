@@ -136,6 +136,7 @@ jobs:
       PIPELINE_CI_MODE: "true"
       MASTER_DAG_DEADLINE_MINUTES: "30"
       MASTER_CHILD_DAG_TIMEOUT_MINUTES: "20"
+      DAG_TEST_VERIFICATION_TIMEOUT_SECONDS: "30"
       PLATFORM_ARTIFACT_DIR: ${{ github.workspace }}/weather-pipeline-simple/artifacts/platform-verification/${{ github.run_id }}-${{ github.run_attempt }}
     defaults:
       run:
@@ -301,6 +302,9 @@ jobs:
             local execution_date="$2"
             local run_ids_json
             local run_id
+            local deadline
+            local state_json
+            local state
             run_ids_json=$(python scripts/airflow_db.py runs-by-execution-date \
               --dag-id "$dag_id" --execution-date "$execution_date")
             run_id=$(printf '%s' "$run_ids_json" | python -c '
@@ -310,7 +314,38 @@ jobs:
               raise SystemExit(f"Expected exactly one {sys.argv[1]} run at {sys.argv[2]}, found {run_ids}")
           print(run_ids[0])
           ' "$dag_id" "$execution_date")
-            verify_airflow_dag_run "$dag_id" "$run_id"
+            deadline=$((SECONDS + DAG_TEST_VERIFICATION_TIMEOUT_SECONDS))
+            while (( SECONDS < deadline )); do
+              state_json=$(python scripts/airflow_db.py dag-run-state \
+                --dag-id "$dag_id" --run-id "$run_id")
+              state=$(printf '%s' "$state_json" | python -c '
+          import json, sys
+          value = json.load(sys.stdin)
+          print(value if value is not None else "")
+          ')
+              case "$state" in
+                success)
+                  verify_airflow_dag_run "$dag_id" "$run_id"
+                  return 0
+                  ;;
+                failed)
+                  echo "DAG test run ${dag_id}/${run_id} failed"
+                  verify_airflow_dag_run "$dag_id" "$run_id" || true
+                  return 1
+                  ;;
+                queued|running|"")
+                  echo "Waiting for DAG test run ${dag_id}/${run_id} to finalize (state=${state:-unregistered})"
+                  ;;
+                *)
+                  echo "DAG test run ${dag_id}/${run_id} has unexpected state '${state}'"
+                  return 1
+                  ;;
+              esac
+              sleep 2
+            done
+            echo "DAG test run ${dag_id}/${run_id} did not finalize within ${DAG_TEST_VERIFICATION_TIMEOUT_SECONDS}s"
+            verify_airflow_dag_run "$dag_id" "$run_id" || true
+            return 1
           }
 
           LIVE_TS_1=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
