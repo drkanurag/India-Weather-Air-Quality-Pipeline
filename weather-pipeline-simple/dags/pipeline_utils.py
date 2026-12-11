@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
 import tempfile
 import time
 
@@ -28,6 +29,26 @@ from file_store import save_file
 LOGGER = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+class BoundedOpenMeteoRetry(Retry):
+    """Apply short exponential delays and cap untrusted Retry-After values."""
+
+    max_backoff_seconds = 8.0
+    max_retry_after_seconds = 10.0
+
+    def get_backoff_time(self):
+        backoff = min(super().get_backoff_time(), self.max_backoff_seconds)
+        if backoff:
+            return min(self.max_backoff_seconds, backoff + random.uniform(0.0, 0.5))
+        return 0.0
+
+    def sleep_for_retry(self, response):
+        retry_after = self.get_retry_after(response)
+        if retry_after is None:
+            return False
+        time.sleep(min(max(retry_after, 0.0), self.max_retry_after_seconds))
+        return True
 
 WEATHER_ENDPOINT = "https://api.open-meteo.com/v1/forecast"
 AIR_QUALITY_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality"
@@ -731,16 +752,17 @@ def send_pipeline_alert(subject, html_content):
 
 
 def _http_session():
-    """Create a requests Session configured with 3 retries and exponential backoff."""
-    retry = Retry(
-        total=3,
-        connect=3,
-        read=3,
+    """Create a requests Session with bounded retries for transient GET failures."""
+    retry = BoundedOpenMeteoRetry(
+        total=2,
+        connect=2,
+        read=2,
+        status=2,
         backoff_factor=1.0,
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=("GET",),
         raise_on_status=False,
-        respect_retry_after_header=False,
+        respect_retry_after_header=True,
     )
     adapter = HTTPAdapter(max_retries=retry)
     session = requests.Session()

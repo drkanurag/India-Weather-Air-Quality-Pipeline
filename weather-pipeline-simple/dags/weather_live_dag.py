@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 import logging
+import os
 
 from airflow import DAG
 from airflow.operators.python import PythonOperator
@@ -32,6 +33,8 @@ from pipeline_utils import (
 
 
 LOGGER = logging.getLogger(__name__)
+CI_MODE = os.environ.get("PIPELINE_CI_MODE", "false").lower() == "true"
+LIVE_SCHEDULE = None if CI_MODE else "*/15 * * * *"
 
 DEFAULT_ARGS = {
     "owner": "airflow",
@@ -290,7 +293,7 @@ with DAG(
     dag_id="weather_live_dag",
     default_args=DEFAULT_ARGS,
     start_date=datetime(2025, 1, 1),
-    schedule_interval="*/15 * * * *",
+    schedule_interval=LIVE_SCHEDULE,
     catchup=False,
     max_active_runs=1,
     tags=["weather", "air-quality", "micro-batch", "live"],

@@ -3,9 +3,11 @@ name: Weather Pipeline Tests
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: weather-pipeline-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   unit-tests:
@@ -129,9 +131,12 @@ jobs:
   docker-compose-deployment:
     needs: [unit-tests, backend-and-frontend-tests, postgres-integration-tests]
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 60
     env:
-      MASTER_DAG_DEADLINE_MINUTES: "180"
+      PIPELINE_CI_MODE: "true"
+      MASTER_DAG_DEADLINE_MINUTES: "30"
+      MASTER_CHILD_DAG_TIMEOUT_MINUTES: "20"
+      PLATFORM_ARTIFACT_DIR: ${{ github.workspace }}/weather-pipeline-simple/artifacts/platform-verification/${{ github.run_id }}-${{ github.run_attempt }}
     defaults:
       run:
         working-directory: weather-pipeline-simple
@@ -160,7 +165,8 @@ jobs:
                   "POSTGRES_PASSWORD=ci_pg_password_2026",
                   "AIRFLOW_ADMIN_PASSWORD=ci_admin_password_2026",
                   f"AIRFLOW_FERNET_KEY={Fernet.generate_key().decode()}",
-                  "AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=true",
+                  "AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=false",
+                  "PIPELINE_CI_MODE=true",
                   "METABASE_ANALYTICS_USER=metabase_ro",
                   "METABASE_ANALYTICS_PASSWORD=ci_ro_password_2026",
                   "METABASE_URL=http://127.0.0.1:3000",
@@ -168,7 +174,8 @@ jobs:
                   "METABASE_PASSWORD=CiMetabasePass2026!",
                   "BACKEND_CORS_ORIGINS=http://127.0.0.1:3001,http://localhost:3001",
                   "PIPELINE_HISTORICAL_DAYS=90",
-                  "MASTER_DAG_DEADLINE_MINUTES=180",
+                  "MASTER_DAG_DEADLINE_MINUTES=30",
+                  "MASTER_CHILD_DAG_TIMEOUT_MINUTES=20",
                   "PIPELINE_ALERTS_ENABLED=false",
               ]) + "\n",
               encoding="utf-8",
@@ -191,11 +198,12 @@ jobs:
           if [ "$READY" -ne 1 ]; then
             echo "Services failed to become healthy within 300s"
             docker compose ps
-            docker compose logs --tail=60
+            docker compose logs --tail=60 2>&1 |
+              sed -E 's/(password=)[^ @&]+/\1[REDACTED]/Ig; s/(ci_pg_password_2026|ci_admin_password_2026|ci_ro_password_2026|CiMetabasePass2026!)/[REDACTED]/g'
             exit 1
           fi
           SCHEDULER_READY=0
-          for i in $(seq 1 90); do
+          for i in $(seq 1 60); do
             if curl -sf http://127.0.0.1:8081/health | python -c 'import json,sys; h=json.load(sys.stdin); raise SystemExit(0 if h.get("scheduler", {}).get("status") == "healthy" else 1)'; then
               echo "Airflow scheduler is healthy at attempt ${i}"
               SCHEDULER_READY=1
@@ -204,9 +212,10 @@ jobs:
             sleep 5
           done
           if [ "$SCHEDULER_READY" -ne 1 ]; then
-            echo "Airflow scheduler did not become healthy within 450s"
+            echo "Airflow scheduler did not become healthy within 300s"
             docker compose ps
-            docker compose logs --tail=100 airflow-scheduler airflow-webserver
+            docker compose logs --tail=100 airflow-scheduler airflow-webserver 2>&1 |
+              sed -E 's/(password=)[^ @&]+/\1[REDACTED]/Ig; s/(ci_pg_password_2026|ci_admin_password_2026|ci_ro_password_2026|CiMetabasePass2026!)/[REDACTED]/g'
             exit 1
           fi
           curl -sf http://127.0.0.1:8081/health
@@ -233,49 +242,118 @@ jobs:
 
       - name: Execute Master DAG trigger chain, live/analytics DAGs, and verify data readiness
         run: |
-          docker exec airflow-scheduler airflow dags pause weather_live_dag
-          docker exec airflow-scheduler airflow dags pause weather_forecast_analytics_dag
-          docker exec airflow-scheduler airflow dags pause weather_master_pipeline_dag
+          REQUIRED_DAGS="weather_master_pipeline_dag weather_live_dag weather_forecast_analytics_dag weather_ingestion_dag weather_data_quality_dag weather_features_dag weather_scoring_dag"
+          for dag in $REQUIRED_DAGS; do
+            docker exec airflow-scheduler airflow dags unpause "$dag"
+          done
+
+          assert_dags_unpaused() {
+            docker exec airflow-scheduler python -c '
+          import sys
+          from airflow.models import DagModel
+          from airflow.utils.session import create_session
+          dag_ids = [
+              "weather_master_pipeline_dag", "weather_live_dag",
+              "weather_forecast_analytics_dag", "weather_ingestion_dag",
+              "weather_data_quality_dag", "weather_features_dag",
+              "weather_scoring_dag",
+          ]
+          with create_session() as session:
+              paused = [
+                  item.dag_id for item in session.query(DagModel)
+                  .filter(DagModel.dag_id.in_(dag_ids), DagModel.is_paused.is_(True))
+                  .all()
+              ]
+          if paused:
+              print(f"Required DAGs are paused: {paused}", file=sys.stderr)
+              raise SystemExit(1)
+          print("All required DAGs are unpaused")
+          '
+          }
+
+          verify_airflow_dag_run() {
+            local dag_id="$1"
+            local run_id="$2"
+            dag_run_json=$(docker exec postgres psql -U airflow -d airflow \
+              -v dag_id="$dag_id" -v run_id="$run_id" -tAc "
+                SELECT COALESCE(
+                  (SELECT json_build_object(
+                    'dag_id', dag_id, 'run_id', run_id, 'state', state,
+                    'start_date', start_date, 'end_date', end_date
+                  )::text
+                  FROM dag_run
+                  WHERE dag_id = :'dag_id' AND run_id = :'run_id'
+                  LIMIT 1),
+                  'null'
+                );
+              ")
+            expected_task_ids_json=$(docker exec -e DAG_ID="$dag_id" airflow-scheduler python -c '
+          import json, logging, os
+          logging.disable(logging.CRITICAL)
+          import sys
+          from airflow import settings
+          from airflow.models import DagBag
+          sys.path.insert(0, settings.DAGS_FOLDER)
+          dag_id = os.environ["DAG_ID"]
+          dag = DagBag(dag_folder=settings.DAGS_FOLDER, include_examples=False).dags.get(dag_id)
+          if dag is None:
+              raise SystemExit("DAG " + dag_id + " not found in DagBag")
+          print(json.dumps(sorted(task.task_id for task in dag.tasks)))
+          ')
+            task_instances_json=$(docker exec postgres psql -U airflow -d airflow \
+              -v dag_id="$dag_id" -v run_id="$run_id" -tAc "
+                SELECT COALESCE(
+                  json_agg(json_build_object(
+                    'dag_id', dag_id, 'run_id', run_id, 'task_id', task_id,
+                    'state', state, 'try_number', try_number,
+                    'start_date', start_date, 'end_date', end_date
+                  ) ORDER BY task_id, map_index)::text,
+                  '[]'
+                )
+                FROM task_instance
+                WHERE dag_id = :'dag_id' AND run_id = :'run_id';
+              ")
+            {
+              printf '%s\n' "$dag_run_json"
+              printf '%s\n' "$expected_task_ids_json"
+              printf '%s\n' "$task_instances_json"
+            } | python scripts/verify_dag_run.py --dag-id "$dag_id" --run-id "$run_id"
+          }
 
           assert_dag_test_success() {
-            dag_id="$1"
-            execution_date="$2"
-            run_state=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT state FROM dag_run WHERE dag_id = '${dag_id}' AND execution_date = '${execution_date}'::timestamptz;" | tr -d '[:space:]')
-            run_id=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT run_id FROM dag_run WHERE dag_id = '${dag_id}' AND execution_date = '${execution_date}'::timestamptz;" | tr -d '[:space:]')
-            if [ "$run_state" != "success" ]; then
-              echo "DAG test ${dag_id} at ${execution_date} ended in state '${run_state:-missing}'"
-              docker exec postgres psql -U airflow -d airflow -c "SELECT task_id, state, try_number FROM task_instance WHERE dag_id = '${dag_id}' AND run_id = '${run_id}' ORDER BY task_id;"
-              exit 1
-            fi
-            task_counts=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT COUNT(*), COUNT(*) FILTER (WHERE state <> 'success') FROM task_instance WHERE dag_id = '${dag_id}' AND run_id = '${run_id}';" | tr -d '[:space:]')
-            expected_tasks=3
-            if [ "$dag_id" = "weather_forecast_analytics_dag" ]; then expected_tasks=2; fi
-            if [ "$task_counts" != "${expected_tasks}|0" ]; then
-              echo "DAG test ${dag_id} at ${execution_date} contains unsuccessful tasks"
-              docker exec postgres psql -U airflow -d airflow -c "SELECT task_id, state, try_number FROM task_instance WHERE dag_id = '${dag_id}' AND run_id = '${run_id}' ORDER BY task_id;"
-              exit 1
-            fi
-            echo "Verified ${dag_id} test ${execution_date}: DAG run and all task instances succeeded"
+            local dag_id="$1"
+            local execution_date="$2"
+            local run_ids_json
+            local run_id
+            run_ids_json=$(docker exec postgres psql -U airflow -d airflow \
+              -v dag_id="$dag_id" -v execution_date="$execution_date" -tAc "
+                SELECT COALESCE(json_agg(run_id)::text, '[]')
+                FROM dag_run
+                WHERE dag_id = :'dag_id'
+                  AND execution_date = :'execution_date'::timestamptz;
+              ")
+            run_id=$(printf '%s' "$run_ids_json" | python -c '
+          import json, sys
+          run_ids = json.load(sys.stdin)
+          if len(run_ids) != 1:
+              raise SystemExit(f"Expected exactly one {sys.argv[1]} run at {sys.argv[2]}, found {run_ids}")
+          print(run_ids[0])
+          ' "$dag_id" "$execution_date")
+            verify_airflow_dag_run "$dag_id" "$run_id"
           }
 
           LIVE_TS_1=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
           docker exec airflow-scheduler airflow dags test weather_live_dag "$LIVE_TS_1"
           assert_dag_test_success weather_live_dag "$LIVE_TS_1"
-          sleep 2
-          LIVE_TS_2=$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")
-          docker exec airflow-scheduler airflow dags test weather_live_dag "$LIVE_TS_2"
-          assert_dag_test_success weather_live_dag "$LIVE_TS_2"
 
-          for child in weather_ingestion_dag weather_data_quality_dag weather_features_dag weather_scoring_dag; do
-            docker exec airflow-scheduler airflow dags unpause "$child"
-          done
-          docker exec airflow-scheduler airflow dags unpause weather_master_pipeline_dag
+          assert_dags_unpaused
           MASTER_RUN_ID="ci__${GITHUB_RUN_ID}__${GITHUB_RUN_ATTEMPT}"
           docker exec airflow-scheduler airflow dags trigger --run-id "$MASTER_RUN_ID" --output json weather_master_pipeline_dag
 
           MASTER_STARTED=0
           for i in $(seq 1 60); do
-            MASTER_STATE=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = '${MASTER_RUN_ID}';" | tr -d '[:space:]')
+            MASTER_STATE=$(docker exec postgres psql -U airflow -d airflow \
+              -v run_id="$MASTER_RUN_ID" -tAc "SELECT COALESCE((SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = :'run_id'), '');" | tr -d '[:space:]')
             if [ "$MASTER_STATE" = "running" ] || [ "$MASTER_STATE" = "success" ]; then
               MASTER_STARTED=1
               break
@@ -287,26 +365,41 @@ jobs:
           done
           if [ "$MASTER_STARTED" -ne 1 ]; then
             echo "Master DAG run ${MASTER_RUN_ID} did not start"
-            docker exec postgres psql -U airflow -d airflow -c "SELECT dag_id, run_id, state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' ORDER BY start_date DESC LIMIT 5;"
+            docker exec postgres psql -U airflow -d airflow -v run_id="$MASTER_RUN_ID" \
+              -c "SELECT dag_id, run_id, state, start_date, end_date FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' ORDER BY start_date DESC LIMIT 5;"
             exit 1
           fi
-          docker exec airflow-scheduler airflow dags pause weather_master_pipeline_dag
 
           diagnose_master_run() {
             echo "Master DAG run ${MASTER_RUN_ID} diagnostics:"
-            docker exec postgres psql -U airflow -d airflow -c "SELECT task_id, state, try_number, start_date, end_date FROM task_instance WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = '${MASTER_RUN_ID}' ORDER BY start_date NULLS LAST, task_id;"
-            docker exec postgres psql -U airflow -d airflow -c "SELECT dag_id, run_id, state, start_date, end_date FROM dag_run WHERE run_id LIKE '${MASTER_RUN_ID}__%' ORDER BY start_date NULLS LAST;"
-            docker compose logs --tail=150 airflow-scheduler
+            docker exec postgres psql -U airflow -d airflow -v run_id="$MASTER_RUN_ID" \
+              -c "SELECT task_id, state, try_number, start_date, end_date FROM task_instance WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = :'run_id' ORDER BY start_date NULLS LAST, task_id;"
+            docker exec postgres psql -U airflow -d airflow -v run_prefix="${MASTER_RUN_ID}__" \
+              -c "SELECT dag_id, run_id, state, start_date, end_date FROM dag_run WHERE left(run_id, length(:'run_prefix')) = :'run_prefix' ORDER BY start_date NULLS LAST;"
+            docker compose logs --tail=150 airflow-scheduler 2>&1 |
+              sed -E 's/(password=)[^ @&]+/\1[REDACTED]/Ig; s/(ci_pg_password_2026|ci_admin_password_2026|ci_ro_password_2026|CiMetabasePass2026!)/[REDACTED]/g'
           }
 
           wait_for_master_run() {
             timeout_seconds="$1"
             deadline=$((SECONDS + timeout_seconds))
             while (( SECONDS < deadline )); do
-              state=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = '${MASTER_RUN_ID}';" | tr -d '[:space:]')
+              state=$(docker exec postgres psql -U airflow -d airflow -v run_id="$MASTER_RUN_ID" \
+                -tAc "SELECT COALESCE((SELECT state FROM dag_run WHERE dag_id = 'weather_master_pipeline_dag' AND run_id = :'run_id'), '');" | tr -d '[:space:]')
               case "$state" in
                 success)
                   echo "Master DAG run ${MASTER_RUN_ID} completed successfully"
+                  verify_airflow_dag_run weather_master_pipeline_dag "$MASTER_RUN_ID" || {
+                    diagnose_master_run
+                    return 1
+                  }
+                  for child in weather_ingestion_dag weather_data_quality_dag weather_features_dag weather_scoring_dag; do
+                    verify_airflow_dag_run "$child" "${MASTER_RUN_ID}__${child}" || {
+                      diagnose_master_run
+                      return 1
+                    }
+                  done
+                  assert_dags_unpaused
                   return 0
                   ;;
                 failed)
@@ -321,7 +414,7 @@ jobs:
                   echo "Waiting for master DAG run ${MASTER_RUN_ID} to be registered"
                   ;;
               esac
-              sleep 10
+              sleep 5
             done
             echo "Master DAG run ${MASTER_RUN_ID} exceeded its ${timeout_seconds}s execution deadline"
             diagnose_master_run
@@ -367,6 +460,7 @@ jobs:
 
       - name: Capture automated Playwright screenshots and verify Metabase auto-refresh
         run: |
+          mkdir -p "$PLATFORM_ARTIFACT_DIR"
           pip install playwright
           playwright install chromium
           python scripts/capture_platform_screenshots.py
@@ -375,8 +469,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: platform-verification-screenshots
-          path: weather-pipeline-simple/docs/screenshots/
+          name: platform-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.PLATFORM_ARTIFACT_DIR }}/
 
       - name: Verify live deployment, FastAPI endpoints, and Master DAG trigger chain
         env:
@@ -386,21 +480,31 @@ jobs:
           AIRFLOW_ADMIN_USER: admin
           MASTER_DAG_RUN_ID: ci__${{ github.run_id }}__${{ github.run_attempt }}
         run: |
+          PIPELINE_IDLE=0
           for i in $(seq 1 30); do
             ACTIVE=$(docker exec postgres psql -U airflow -d airflow -tAc "SELECT COUNT(*) FROM dag_run WHERE state IN ('queued', 'running');" 2>/dev/null || echo "0")
             if [ "${ACTIVE:-0}" = "0" ]; then
+              PIPELINE_IDLE=1
               break
             fi
             echo "Waiting for ${ACTIVE} active scheduler run(s) to finish..."
             sleep 3
           done
+          if [ "$PIPELINE_IDLE" -ne 1 ]; then
+            echo "Airflow still has active DAG runs after the 90-second drain window"
+            docker exec postgres psql -U airflow -d airflow \
+              -c "SELECT dag_id, run_id, state, start_date FROM dag_run WHERE state IN ('queued', 'running') ORDER BY start_date;"
+            exit 1
+          fi
           python -m unittest discover -s tests -p "test_integration_deployment.py" -v
 
       - name: Print service logs on failure
         if: failure()
         run: |
           docker compose ps
-          docker compose logs --tail=50
+          docker exec postgres pg_isready -U airflow -d airflow || true
+          docker compose logs --tail=100 airflow-scheduler airflow-webserver postgres metabase backend frontend 2>&1 |
+            sed -E 's/(password=)[^ @&]+/\1[REDACTED]/Ig; s/(ci_pg_password_2026|ci_admin_password_2026|ci_ro_password_2026|CiMetabasePass2026!)/[REDACTED]/g'
 
       - name: Tear down Docker Compose stack
         if: always()

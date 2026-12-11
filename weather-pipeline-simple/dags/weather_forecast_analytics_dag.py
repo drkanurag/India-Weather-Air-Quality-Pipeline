@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 import logging
+import os
 
 from airflow import DAG
 from airflow.operators.python import PythonOperator
@@ -28,6 +29,8 @@ from pipeline_utils import (
 
 
 LOGGER = logging.getLogger(__name__)
+CI_MODE = os.environ.get("PIPELINE_CI_MODE", "false").lower() == "true"
+FORECAST_SCHEDULE = None if CI_MODE else "0 1 * * *"
 
 DEFAULT_ARGS = {
     "owner": "airflow",
@@ -57,7 +60,7 @@ def fetch_7d_weather_forecast():
             try:
                 record_api_metrics(postgres, [exc.api_metric])
             except Exception:
-                pass
+                LOGGER.exception("Failed to persist Open-Meteo failure telemetry")
         raise
     try:
         forecast_df = parse_7d_weather_forecast(payload)
@@ -250,7 +253,7 @@ with DAG(
     dag_id="weather_forecast_analytics_dag",
     default_args=DEFAULT_ARGS,
     start_date=datetime(2025, 1, 1),
-    schedule_interval="0 1 * * *",
+    schedule_interval=FORECAST_SCHEDULE,
     catchup=False,
     max_active_runs=1,
     tags=["weather", "forecast", "analytics", "optional"],

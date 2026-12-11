@@ -72,7 +72,7 @@ Urban weather and air quality fluctuate rapidly across Indian cities, yet raw me
 | - /v1/forecast (weather + 7d)     |
 | - /v1/air-quality (pollutants/AQI)|
 +-----------------+-----------------+
-                  |  HTTPS (30s timeout, 3 retries + backoff)
+                  |  HTTPS (5s connect / 25s read; 3 attempts with bounded backoff)
                   v
 +-----------------------------------+       +----------------------------------+
 | Apache Airflow 2.9.2              | ----> | CSV Stage Store (./data/)        |
@@ -121,7 +121,7 @@ Open-Meteo APIs ──▶ [weather_ingestion_dag] ──▶ weather_raw_hourly +
 ## 7. Apache Airflow DAGs
 | DAG ID | Schedule | Task Chain | Primary Tables Written | CSV Outputs |
 |---|---|---|---|---|
-| `weather_master_pipeline_dag` | `30 0 * * *` (`06:00 IST`) | `trigger_ingestion` → `trigger_data_quality` → `trigger_features` → `trigger_scoring` (`30m` timeout, `failed_states=['failed']`) | — | — |
+| `weather_master_pipeline_dag` | `30 0 * * *` (`06:00 IST`) | `trigger_ingestion` → `trigger_data_quality` → `trigger_features` → `trigger_scoring` (`30m` run deadline, `20m` per child, `failed_states=['failed']`) | — | — |
 | `weather_ingestion_dag` | `None` (Master) | `[fetch_weather_hourly, fetch_air_quality_hourly]` → `load_to_postgres` | `weather_raw_hourly`, `air_quality_raw_hourly`, `pipeline_api_metrics` | `raw/weather_raw_<date>.csv`, `raw/airquality_raw_<date>.csv` |
 | `weather_data_quality_dag` | `None` (Master) | `[validate_weather_quality, validate_air_quality]` → `evaluate_api_and_build_report` → `gate_downstream_pipeline` | `data_quality_reports` | `quality/data_quality_report_<date>.csv` |
 | `weather_features_dag` | `None` (Master) | `compute_daily_weather` → `compute_daily_air_quality` → `join_and_add_flags` → `load_and_export` | `weather_features_final` | `features/weather_features_<date>.csv` |
@@ -137,7 +137,7 @@ Open-Meteo APIs ──▶ [weather_ingestion_dag] ──▶ weather_raw_hourly +
 - **Air Quality Endpoint**: `https://air-quality-api.open-meteo.com/v1/air-quality`
   - Hourly: `pm10,pm2_5,nitrogen_dioxide,ozone,us_aqi,carbon_monoxide,sulphur_dioxide,dust,uv_index` (`past_days=${PIPELINE_HISTORICAL_DAYS:-90}`, `forecast_days=1`, `timezone=Asia/Kolkata`)
   - Live: `current=pm2_5,pm10,us_aqi,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,dust,uv_index`
-- **Multi-City Batching & Resilience**: Sends all configured cities (`config/cities.json`) in a single HTTP GET call (`timeout=30s`, `Retry(total=3, backoff_factor=1.0)` for HTTP `429, 500, 502, 503, 504`). Reads JSON error `reason` on HTTP `>= 400`, validates list length == city count, drops future hours `> now(Asia/Kolkata)`, preserves nulls as `NaN`/`NULL`, and logs stage-separated telemetry (`http_success`, `parse_success`, `validation_success`, `db_ingestion_success`, `duplicates_detected`) to `pipeline_api_metrics` plus run outcomes to `pipeline_execution_reports`.
+- **Multi-City Batching & Resilience**: Sends all configured cities (`config/cities.json`) in a single HTTP GET call (separate `5s` connect and `25s` read timeouts, three total attempts, exponential backoff with jitter, and a `10s` cap on `Retry-After` delays for HTTP `429, 500, 502, 503, 504`). Permanent HTTP errors are not retried. Reads JSON error `reason` on HTTP `>= 400`, validates list length == city count, drops future hours `> now(Asia/Kolkata)`, preserves nulls as `NaN`/`NULL`, and logs stage-separated telemetry (`http_success`, `parse_success`, `validation_success`, `db_ingestion_success`, `duplicates_detected`) to `pipeline_api_metrics` plus run outcomes to `pipeline_execution_reports`.
 
 ## 9. Database Architecture & Data Dictionary
 PostgreSQL runs two databases created by `initdb/01_create_databases.sql`: `weather_pipeline_db` (analytics warehouse) and `metabase` (Metabase settings). `initdb/02_create_readonly_user.sh` creates `metabase_ro` with read-only `SELECT` privileges (including `ALTER DEFAULT PRIVILEGES`), and `ensure_readonly_analytics_role` also ensures these read-only grants on existing upgraded deployments. Snapshot tables use atomic transactions (`CREATE TABLE IF NOT EXISTS` + `TRUNCATE` + `ALTER TABLE ...` + `INSERT`), while longitudinal tables (`weather_raw_hourly`, `air_quality_raw_hourly`, `weather_features_final`, `city_score_history`, `weather_live_readings`) use `ON CONFLICT DO UPDATE` upserts so multi-month history is preserved across refreshes.
@@ -299,18 +299,21 @@ cd frontend && npm ci && npm run build && cd ..
 RUN_LIVE_API_TESTS=1 python -m unittest discover -s tests -p "test_integration_api.py" -v
 
 # 5. Live deployment, Master DAG trigger-chain, Metabase & FastAPI verification
+# Set PIPELINE_CI_MODE=true in .env to disable cron triggers during manual testing.
 MASTER_DAG_RUN_ID=ci__local__1
 docker exec airflow-scheduler airflow dags trigger --run-id "$MASTER_DAG_RUN_ID" weather_master_pipeline_dag
 RUN_DEPLOYMENT_TESTS=1 RUN_MASTER_DAG_TEST=1 MASTER_DAG_RUN_ID="$MASTER_DAG_RUN_ID" BACKEND_URL=http://127.0.0.1:8000 python -m unittest discover -s tests -p "test_integration_deployment.py" -v
 
 # 6. Automated browser screenshot + theme/mobile/Metabase refresh checks
+python -m pip install playwright
+python -m playwright install chromium
 python scripts/capture_platform_screenshots.py
 ```
 The master run ID used by the trigger and integration test must match exactly; use a unique value for each run.
-GitHub Actions (`.github/workflows/tests.yml`) runs the complete five-job suite on pull requests targeting `main`, pushes to `main`, and manual `workflow_dispatch`. Feature-branch pushes do not launch a duplicate run; pull-request updates remain covered by the `pull_request` trigger. The jobs are (1) `unit-tests` on Python 3.11 with Apache Airflow 2.9.2 (`constraints-3.11.txt`), (2) `backend-and-frontend-tests` running `backend/tests` and `npm ci && npm run build` in `frontend/`, (3) `postgres-integration-tests` against a real `postgres:15-alpine` service container (`test_integration_postgres.py`), (4) `live-api-integration-tests` (`test_integration_api.py`), and (5) `docker-compose-deployment` spinning up the complete 7-service Docker Compose stack (`postgres`, Airflow webserver/scheduler/init, `metabase`, `backend`, `frontend`), explicitly triggering `weather_master_pipeline_dag`, provisioning Metabase, running Playwright verification + uploading screenshots (`actions/upload-artifact@v4`), and running `test_integration_deployment.py` across all 13 CSVs, 27 Metabase cards, 4 filters, and FastAPI routes. The deployment job waits for Airflow's scheduler health, uses unique DAG run IDs, and enforces a configurable `MASTER_DAG_DEADLINE_MINUTES` deadline (default: 180 minutes). For genuine runtime evidence and screenshots from the live deployment, see [`docs/EXECUTION_REPORT.md`](docs/EXECUTION_REPORT.md) and [`docs/screenshots/`](docs/screenshots/).
+GitHub Actions (`.github/workflows/tests.yml`) runs all five test jobs only on pushes to `main` and manual `workflow_dispatch`; active verification runs are serialized rather than canceled. CI sets `PIPELINE_CI_MODE=true`, disabling only the master, live and forecast cron schedules while leaving DAGs unpaused for explicit test triggers. The jobs are (1) `unit-tests` on Python 3.11 with Apache Airflow 2.9.2 (`constraints-3.11.txt`), (2) `backend-and-frontend-tests` running `backend/tests` and `npm ci && npm run build` in `frontend/`, (3) `postgres-integration-tests` against a real `postgres:15-alpine` service container (`test_integration_postgres.py`), (4) `live-api-integration-tests` (`test_integration_api.py`), and (5) `docker-compose-deployment` starting the complete Compose stack, checking scheduler health, verifying the exact master/child DAG run IDs and dynamically discovered task sets, provisioning Metabase, and running `test_integration_deployment.py` across all 13 CSV outputs, 27 Metabase cards, 4 filters, and FastAPI routes. Master run deadline defaults to 30 minutes, each child trigger to 20 minutes, and the complete deployment job to 60 minutes. Playwright verifies actual five-minute dashboard refresh requests and uploads its report and fresh screenshots to a run/attempt-specific artifact directory. The Chrome CDP fallback explicitly fails as unverified when mandatory Playwright checks are unavailable. For historical runtime evidence and committed documentation screenshots, see [`docs/EXECUTION_REPORT.md`](docs/EXECUTION_REPORT.md) and [`docs/screenshots/`](docs/screenshots/).
 
 ## 19. Troubleshooting Guide
-- **Open-Meteo HTTP 429 / Transient Failure**: `fetch_open_meteo_with_metrics` retries 3 times with exponential backoff. Wait a few minutes before re-triggering if rate-limited.
+- **Open-Meteo HTTP 429 / Transient Failure**: `fetch_open_meteo_with_metrics` makes at most three total HTTP attempts with exponential backoff, jitter and a bounded `Retry-After` delay. Wait a few minutes before re-triggering if rate-limited.
 - **Empty Metabase Tables**: Run `weather_master_pipeline_dag` and `weather_live_dag` first, then click **Admin → Databases → Weather Pipeline DB → Sync database schema now**.
 - **Metabase Pull Fails**: Run `docker pull metabase/metabase:v0.50.32`; if unavailable, update the tag in `docker-compose.yml`.
 - **Docker Compose Fails on Missing Env Vars**: Ensure `.env` exists and `POSTGRES_USER`, `POSTGRES_PASSWORD`, `AIRFLOW_ADMIN_PASSWORD`, and `AIRFLOW_FERNET_KEY` are set.

@@ -1,6 +1,8 @@
 from datetime import date, datetime, timedelta
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,7 +14,8 @@ import pandas as pd
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 DAGS_DIR = PROJECT_DIR / "dags"
 METABASE_DIR = PROJECT_DIR / "metabase"
-for path_dir in (DAGS_DIR, METABASE_DIR):
+SCRIPTS_DIR = PROJECT_DIR / "scripts"
+for path_dir in (DAGS_DIR, METABASE_DIR, SCRIPTS_DIR):
     if str(path_dir) not in sys.path:
         sys.path.insert(0, str(path_dir))
 
@@ -66,6 +69,8 @@ from setup_metabase import (  # noqa: E402
     dashboard_parameters,
     ensure_database,
 )
+import capture_platform_screenshots as browser_verification  # noqa: E402
+from verify_dag_run import validate_dag_run  # noqa: E402
 
 
 class PipelineUtilsTests(unittest.TestCase):
@@ -97,12 +102,19 @@ class PipelineUtilsTests(unittest.TestCase):
     def test_http_session_retry_and_backoff_config(self):
         session = _http_session()
         adapter = session.get_adapter("https://")
-        self.assertEqual(adapter.max_retries.total, 3)
-        self.assertEqual(adapter.max_retries.connect, 3)
-        self.assertEqual(adapter.max_retries.read, 3)
+        self.assertEqual(adapter.max_retries.total, 2)
+        self.assertEqual(adapter.max_retries.connect, 2)
+        self.assertEqual(adapter.max_retries.read, 2)
         self.assertEqual(adapter.max_retries.backoff_factor, 1.0)
         self.assertIn(429, adapter.max_retries.status_forcelist)
-        self.assertFalse(adapter.max_retries.respect_retry_after_header)
+        self.assertIn(503, adapter.max_retries.status_forcelist)
+        self.assertNotIn(400, adapter.max_retries.status_forcelist)
+        self.assertTrue(adapter.max_retries.respect_retry_after_header)
+        with patch("pipeline_utils.time.sleep") as sleep:
+            response = MagicMock()
+            response.headers = {"Retry-After": "120"}
+            self.assertTrue(adapter.max_retries.sleep_for_retry(response))
+            sleep.assert_called_once_with(10)
 
     def test_fetch_open_meteo_with_metrics_success_and_http_400_reason(self):
         mock_ok = MagicMock()
@@ -135,6 +147,7 @@ class PipelineUtilsTests(unittest.TestCase):
             "error": True,
             "reason": "Parameter 'hourly' contains unknown variable",
         }
+        mock_session.get.reset_mock()
         mock_session.get.return_value = mock_err
 
         with patch("pipeline_utils._http_session", return_value=mock_session):
@@ -144,6 +157,7 @@ class PipelineUtilsTests(unittest.TestCase):
                 fetch_open_meteo_json(WEATHER_ENDPOINT, {"hourly": "invalid_var"})
             self.assertFalse(ctx.exception.api_metric["success"])
             self.assertEqual(ctx.exception.api_metric["http_status"], 400)
+            self.assertEqual(mock_session.get.call_count, 1)
 
         mock_session.get.side_effect = TimeoutError("connection timed out")
         with patch("pipeline_utils._http_session", return_value=mock_session):
@@ -1054,13 +1068,180 @@ class DagStructureTests(unittest.TestCase):
         master_dag = dagbag.dags["weather_master_pipeline_dag"]
         self.assertEqual(
             master_dag.dagrun_timeout,
-            timedelta(minutes=int(os.environ.get("MASTER_DAG_DEADLINE_MINUTES", "180"))),
+            timedelta(minutes=int(os.environ.get("MASTER_DAG_DEADLINE_MINUTES", "30"))),
+        )
+        self.assertEqual(
+            master_dag.get_task("trigger_ingestion").execution_timeout,
+            timedelta(minutes=int(os.environ.get("MASTER_CHILD_DAG_TIMEOUT_MINUTES", "20"))),
         )
         for task in master_dag.tasks:
             self.assertIsNotNone(task.execution_timeout)
             self.assertEqual(task.retries, 0)
-            self.assertEqual(task.poke_interval, 20)
+            self.assertEqual(task.poke_interval, 10)
+            self.assertEqual(task.allowed_states, ["success"])
+            self.assertEqual(task.failed_states, ["failed"])
             self.assertTrue(task.trigger_run_id.endswith(f"__{task.trigger_dag_id}"))
+
+    def test_ci_mode_disables_only_scheduled_dag_runs(self):
+        source = """
+import json
+from pathlib import Path
+import sys
+from airflow.models import DagBag
+dags_folder = Path.cwd() / "dags"
+sys.path.insert(0, str(dags_folder))
+dagbag = DagBag(dag_folder=str(dags_folder), include_examples=False)
+print(json.dumps({
+    dag_id: dagbag.dags[dag_id].schedule_interval
+    for dag_id in (
+        "weather_master_pipeline_dag",
+        "weather_live_dag",
+        "weather_forecast_analytics_dag",
+    )
+}))
+"""
+        environment = os.environ.copy()
+        environment["PIPELINE_CI_MODE"] = "true"
+        environment["AIRFLOW__CORE__LOAD_EXAMPLES"] = "False"
+        completed = subprocess.run(
+            [sys.executable, "-c", source],
+            cwd=PROJECT_DIR,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        schedules = json.loads(completed.stdout.strip().splitlines()[-1])
+        self.assertEqual(
+            schedules,
+            {
+                "weather_master_pipeline_dag": None,
+                "weather_live_dag": None,
+                "weather_forecast_analytics_dag": None,
+            },
+        )
+
+
+class DagRunValidationTests(unittest.TestCase):
+    dag_id = "weather_forecast_analytics_dag"
+    run_id = "manual__forecast-check"
+    expected_task_ids = [
+        "fetch_7d_weather_forecast",
+        "run_pm25_forecast_and_anomalies",
+        "export_analytics_csv",
+    ]
+
+    def setUp(self):
+        self.dag_run = {"dag_id": self.dag_id, "run_id": self.run_id, "state": "success"}
+        self.task_instances = [
+            {
+                "dag_id": self.dag_id,
+                "run_id": self.run_id,
+                "task_id": task_id,
+                "state": "success",
+                "try_number": 1,
+                "start_date": "2026-12-11T00:00:00+00:00",
+                "end_date": "2026-12-11T00:00:01+00:00",
+            }
+            for task_id in self.expected_task_ids
+        ]
+
+    def test_three_successful_forecasting_tasks_pass(self):
+        self.assertEqual(
+            validate_dag_run(
+                self.dag_id,
+                self.run_id,
+                self.dag_run,
+                self.expected_task_ids,
+                self.task_instances,
+            ),
+            [],
+        )
+
+    def test_missing_task_fails(self):
+        failures = validate_dag_run(
+            self.dag_id,
+            self.run_id,
+            self.dag_run,
+            self.expected_task_ids,
+            self.task_instances[:-1],
+        )
+        self.assertTrue(any("missing task instance export_analytics_csv" in item for item in failures))
+
+    def test_failed_task_fails(self):
+        failed_tasks = [dict(task) for task in self.task_instances]
+        failed_tasks[0]["state"] = "failed"
+        failures = validate_dag_run(
+            self.dag_id, self.run_id, self.dag_run, self.expected_task_ids, failed_tasks
+        )
+        self.assertTrue(any("has state 'failed'" in item for item in failures))
+
+    def test_null_task_state_fails(self):
+        null_tasks = [dict(task) for task in self.task_instances]
+        null_tasks[0]["state"] = None
+        failures = validate_dag_run(
+            self.dag_id, self.run_id, self.dag_run, self.expected_task_ids, null_tasks
+        )
+        self.assertTrue(any("has state None" in item for item in failures))
+
+    def test_incorrect_dag_run_id_fails(self):
+        wrong_run = dict(self.dag_run, run_id="manual__different-run")
+        failures = validate_dag_run(
+            self.dag_id, self.run_id, wrong_run, self.expected_task_ids, self.task_instances
+        )
+        self.assertTrue(any("does not match returned run" in item for item in failures))
+
+
+class BrowserVerificationTests(unittest.TestCase):
+    def test_browser_verification_requires_every_check_and_fresh_screenshot(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            artifact_dir = Path(tmpdir) / "run"
+            artifact_dir.mkdir()
+            with patch.object(browser_verification, "OUT_DIR", artifact_dir):
+                screenshots = []
+                for filename in browser_verification.REQUIRED_SCREENSHOTS:
+                    screenshot = artifact_dir / filename
+                    screenshot.write_bytes(b"fresh-image")
+                    screenshots.append(str(screenshot))
+                passing_results = {
+                    "checks": {name: True for name in browser_verification.REQUIRED_CHECKS},
+                    "errors": [],
+                    "screenshots": screenshots,
+                }
+                self.assertEqual(browser_verification.validate_browser_results(passing_results), [])
+                self.assertEqual(browser_verification.browser_verification_exit_code(passing_results), 0)
+
+                failing_results = dict(passing_results)
+                failing_results["checks"] = dict(passing_results["checks"])
+                failing_results["checks"]["metabase_auto_refresh_verified"] = False
+                self.assertEqual(browser_verification.browser_verification_exit_code(failing_results), 1)
+
+                empty_screenshot = artifact_dir / browser_verification.REQUIRED_SCREENSHOTS[0]
+                empty_screenshot.write_bytes(b"")
+                failures = browser_verification.validate_browser_results(passing_results)
+                self.assertTrue(any("missing or empty" in item for item in failures))
+
+    def test_screenshots_from_outside_run_artifact_directory_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            artifact_dir = Path(tmpdir) / "run"
+            external_dir = Path(tmpdir) / "previous-run"
+            artifact_dir.mkdir()
+            external_dir.mkdir()
+            screenshots = []
+            for filename in browser_verification.REQUIRED_SCREENSHOTS:
+                screenshot = external_dir / filename
+                screenshot.write_bytes(b"old-image")
+                screenshots.append(str(screenshot))
+            results = {
+                "checks": {name: True for name in browser_verification.REQUIRED_CHECKS},
+                "errors": [],
+                "screenshots": screenshots,
+            }
+            with patch.object(browser_verification, "OUT_DIR", artifact_dir):
+                failures = browser_verification.validate_browser_results(results)
+            self.assertTrue(any("outside this run's artifact directory" in item for item in failures))
 
 
 if __name__ == "__main__":
