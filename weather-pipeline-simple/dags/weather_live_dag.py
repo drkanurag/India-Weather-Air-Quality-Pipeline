@@ -18,6 +18,7 @@ from pipeline_utils import (
     finalize_api_metric,
     ist_today,
     parse_open_meteo_response,
+    read_sql_df,
     record_api_metrics,
     record_pipeline_execution_report,
     replace_table,
@@ -158,7 +159,8 @@ def fetch_live_readings():
 
 def append_to_postgres():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    dataframe = postgres.get_pandas_df(
+    dataframe = read_sql_df(
+        postgres,
         f"SELECT {', '.join(LIVE_COLUMNS)} FROM staging.weather_live_staging"
     )
     if dataframe.empty:
@@ -198,7 +200,9 @@ def append_to_postgres():
                 "DELETE FROM weather_live_readings WHERE observed_at < NOW() - INTERVAL '30 days'",
                 """
                 UPDATE pipeline_api_metrics
-                SET db_ingestion_success = TRUE,
+                SET db_ingestion_success = COALESCE(http_success, FALSE)
+                                          AND COALESCE(parse_success, FALSE)
+                                          AND COALESCE(validation_success, FALSE),
                     processing_status = CASE
                         WHEN COALESCE(http_success, FALSE)
                          AND COALESCE(parse_success, FALSE)
@@ -248,7 +252,7 @@ def append_to_postgres():
                 failure_reason=str(exc),
             )
         except Exception:
-            pass
+            LOGGER.exception("Could not record the failed live PostgreSQL ingestion status")
         raise
     ensure_readonly_analytics_role(postgres)
 
@@ -257,7 +261,8 @@ def export_live_csv():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     today = ist_today()
     select_cols = ", ".join(f"w.{col}" for col in LIVE_COLUMNS)
-    dataframe = postgres.get_pandas_df(
+    dataframe = read_sql_df(
+        postgres,
         f"""
         WITH target_date AS (
             SELECT COALESCE(

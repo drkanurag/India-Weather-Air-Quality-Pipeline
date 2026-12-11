@@ -5,13 +5,14 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:?Set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres/airflow
     AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY in .env}
-    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION:-false}
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'False'
     # Connection used by every DAG (PostgresHook conn id: weather_pipeline_postgres)
     AIRFLOW_CONN_WEATHER_PIPELINE_POSTGRES: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/weather_pipeline_db
     PIPELINE_CITIES_FILE: /opt/airflow/config/cities.json
     PIPELINE_HISTORICAL_DAYS: ${PIPELINE_HISTORICAL_DAYS:-90}
+    MASTER_DAG_DEADLINE_MINUTES: ${MASTER_DAG_DEADLINE_MINUTES:-180}
     METABASE_ANALYTICS_USER: ${METABASE_ANALYTICS_USER:-metabase_ro}
     METABASE_ANALYTICS_PASSWORD: ${METABASE_ANALYTICS_PASSWORD:-}
     PIPELINE_ALERTS_ENABLED: ${PIPELINE_ALERTS_ENABLED:-false}
@@ -44,7 +45,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: airflow
       METABASE_ANALYTICS_USER: ${METABASE_ANALYTICS_USER:-metabase_ro}
-      METABASE_ANALYTICS_PASSWORD: ${METABASE_ANALYTICS_PASSWORD:-}
+      METABASE_ANALYTICS_PASSWORD: ${METABASE_ANALYTICS_PASSWORD:?Set METABASE_ANALYTICS_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./initdb:/docker-entrypoint-initdb.d:ro
@@ -122,6 +123,60 @@ services:
       start_period: 60s
     depends_on:
       postgres:
+        condition: service_healthy
+    networks: [pipeline-net]
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: weather-api-backend:1.0.0
+    container_name: weather-api-backend
+    ports: ["127.0.0.1:8000:8000"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: weather_pipeline_db
+      METABASE_ANALYTICS_USER: ${METABASE_ANALYTICS_USER:-metabase_ro}
+      METABASE_ANALYTICS_PASSWORD: ${METABASE_ANALYTICS_PASSWORD:?Set METABASE_ANALYTICS_PASSWORD in .env}
+      PIPELINE_HISTORICAL_DAYS: ${PIPELINE_HISTORICAL_DAYS:-90}
+      AIRFLOW_HEALTH_URL: http://airflow-webserver:8080/health
+      AIRFLOW_PUBLIC_URL: ${AIRFLOW_PUBLIC_URL:-http://127.0.0.1:8081}
+      METABASE_PUBLIC_URL: ${METABASE_URL:-http://127.0.0.1:3000}
+      BACKEND_CORS_ORIGINS: ${BACKEND_CORS_ORIGINS:-http://127.0.0.1:3001,http://localhost:3001}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    networks: [pipeline-net]
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: weather-web-frontend:1.0.0
+    container_name: weather-web-frontend
+    ports: ["127.0.0.1:3001:3001"]
+    environment:
+      BACKEND_INTERNAL_URL: http://backend:8000
+      NEXT_PUBLIC_APP_NAME: India Environmental Intelligence Platform
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3001').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    depends_on:
+      backend:
         condition: service_healthy
     networks: [pipeline-net]
     restart: unless-stopped

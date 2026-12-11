@@ -1,0 +1,83 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: 244 246 251;
+  --bg-surface: 255 255 255;
+  --bg-elevated: 237 241 249;
+  --bg-sidebar: rgba(255, 255, 255, 0.94);
+  --bg-header: rgba(244, 246, 251, 0.88);
+  --bg-card: rgba(255, 255, 255, 0.9);
+  --accent-primary: 79 70 229;
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --border-subtle: rgba(15, 23, 42, 0.1);
+  --card-border: rgba(15, 23, 42, 0.09);
+  --grid-line: rgba(15, 23, 42, 0.06);
+  --ring-track: rgba(15, 23, 42, 0.1);
+  --tooltip-bg: #ffffff;
+}
+
+.dark {
+  --bg-canvas: 10 12 22;
+  --bg-surface: 18 21 38;
+  --bg-elevated: 26 30 54;
+  --bg-sidebar: rgba(13, 16, 30, 0.96);
+  --bg-header: rgba(10, 12, 22, 0.85);
+  --bg-card: rgba(18, 21, 38, 0.82);
+  --accent-primary: 139 92 246;
+  --text-primary: #f3f5fb;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --card-border: rgba(255, 255, 255, 0.08);
+  --grid-line: rgba(255, 255, 255, 0.06);
+  --ring-track: rgba(255, 255, 255, 0.1);
+  --tooltip-bg: #0f172a;
+}
+
+.dark .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(195deg) brightness(92%) contrast(92%) saturate(0.75);
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: rgb(var(--bg-canvas));
+  color: var(--text-primary);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  transition: background-color 240ms ease, color 240ms ease;
+}
+
+.glass-card {
+  background: rgb(var(--bg-surface) / 0.88);
+  border: 1px solid var(--card-border);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.surface-elevated {
+  background: rgb(var(--bg-elevated));
+  border: 1px solid var(--card-border);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.leaflet-container {
+  font-family: inherit;
+  border-radius: 0.875rem;
+  z-index: 1;
+}

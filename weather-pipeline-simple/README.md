@@ -55,11 +55,13 @@ Urban weather and air quality fluctuate rapidly across Indian cities, yet raw me
 |---|---|---|
 | Data Source | Open-Meteo Weather & Air Quality APIs | Free REST JSON (no API key, CC BY 4.0) |
 | Orchestration | Apache Airflow (`LocalExecutor`) | `apache/airflow:2.9.2` |
-| Processing & Analytics | Python, Pandas, NumPy, Requests | Bundled in Airflow 2.9.2 image |
-| Warehouse & Metadata DB | PostgreSQL | `postgres:15-alpine` (`weather_pipeline_db`, `metabase`) |
+| Processing & Analytics | Python, Pandas, NumPy, SQLAlchemy | Bundled in Airflow 2.9.2 + FastAPI services |
+| Warehouse & Metadata DB | PostgreSQL | `postgres:15-alpine` (`weather_pipeline_db`, `metabase`, `metabase_ro` read-only role) |
+| Backend REST API | FastAPI + Uvicorn + SQLAlchemy | `weather-api-backend:1.0.0` (`127.0.0.1:8000`, read-only `/api/v1/*`, `TTLCache`, GZip) |
+| Web Frontend | Next.js 14 + TypeScript + Tailwind + Framer Motion + Recharts + Leaflet | `weather-web-frontend:1.0.0` (`127.0.0.1:3001`, 13 interactive views, Dark/Light mode) |
 | File Exports | Local CSV stage store (`file_store.py`) | Date-stamped snapshots under `data/` |
-| BI Visualisation | Metabase | `metabase/metabase:v0.50.32` (`Asia/Kolkata`) |
-| Containers & CI | Docker Compose & GitHub Actions | `tests.yml` with official Airflow 2.9.2 constraints |
+| BI Visualisation | Metabase | `metabase/metabase:v0.50.32` (`Asia/Kolkata`, companion 27-card dashboard) |
+| Containers & CI | Docker Compose & GitHub Actions | `tests.yml` with official Airflow constraints, backend/frontend builds & Playwright checks |
 
 ## 5. System Architecture & Data Flow
 
@@ -85,10 +87,14 @@ Urban weather and air quality fluctuate rapidly across Indian cities, yet raw me
                   |  Atomic transactions + UPSERTs
                   v
 +-----------------------------------+       +----------------------------------+
-| PostgreSQL 15                     | ----> | Metabase v0.50.32                |
+| PostgreSQL 15                     | ----> | Metabase v0.50.32 (:3000)        |
 | DB: weather_pipeline_db           |  RO   | India Environmental Intelligence |
-| User: metabase_ro (SELECT only)   | user  | Dashboard (8 KPIs + 12 Charts +  |
-+-----------------------------------+       | 3 DQ Cards + 4 Field Filters)    |
+| User: metabase_ro (SELECT only)   | user  | Dashboard (27 Cards, 4 Filters)  |
+|                                   |       +----------------------------------+
+|                                   |
+|                                   |  RO   +----------------------------------+
+|                                   | ----> | FastAPI Backend (:8000)          |
++-----------------------------------+ user  | /api/v1/* -> Next.js UI (:3001)  |
                                             +----------------------------------+
 ```
 
@@ -260,6 +266,8 @@ docker compose up --build -d
 docker compose ps
 ```
 All ports are bound to `127.0.0.1` for security:
+- **Web Platform UI (Next.js)**: `http://127.0.0.1:3001` (Pages: `/`, `/overview`, `/live-weather`, `/air-quality`, `/map`, `/compare`, `/history`, `/risk`, `/forecasts`, `/quality`, `/pipeline`, `/metabase`, `/about`)
+- **Backend REST API (FastAPI)**: `http://127.0.0.1:8000` (Endpoints: `/api/v1/health`, `/api/v1/readiness`, `/overview`, `/weather/live`, `/air-quality`, `/cities`, `/cities/{city}`, `/compare`, `/history`, `/risk`, `/forecasts`, `/quality`, `/pipeline`)
 - **Airflow UI**: `http://127.0.0.1:8081`
 - **Metabase UI**: `http://127.0.0.1:3000`
 - **PostgreSQL**: `127.0.0.1:5433`
@@ -278,16 +286,28 @@ All ports are bound to `127.0.0.1` for security:
 ## 18. Testing & CI Instructions
 ```bash
 cd weather-pipeline-simple
-# 1. Unit & regression suite (works offline)
+# 1. Pipeline unit & regression suite (works offline)
 python -m unittest discover -s tests -p "test_pipeline.py" -v
 
-# 2. Live Open-Meteo API integration tests
+# 2. FastAPI backend unit tests (mocked read-only DB)
+python -m unittest discover -s backend/tests -v
+
+# 3. Frontend Next.js production typecheck & build
+cd frontend && npm ci && npm run build && cd ..
+
+# 4. Live Open-Meteo API integration tests
 RUN_LIVE_API_TESTS=1 python -m unittest discover -s tests -p "test_integration_api.py" -v
 
-# 3. Live deployment integration tests (after starting Docker Compose & provisioning Metabase)
-RUN_DEPLOYMENT_TESTS=1 python -m unittest discover -s tests -p "test_integration_deployment.py" -v
+# 5. Live deployment, Master DAG trigger-chain, Metabase & FastAPI verification
+MASTER_DAG_RUN_ID=ci__local__1
+docker exec airflow-scheduler airflow dags trigger --run-id "$MASTER_DAG_RUN_ID" weather_master_pipeline_dag
+RUN_DEPLOYMENT_TESTS=1 RUN_MASTER_DAG_TEST=1 MASTER_DAG_RUN_ID="$MASTER_DAG_RUN_ID" BACKEND_URL=http://127.0.0.1:8000 python -m unittest discover -s tests -p "test_integration_deployment.py" -v
+
+# 6. Automated browser screenshot + theme/mobile/Metabase refresh checks
+python scripts/capture_platform_screenshots.py
 ```
-GitHub Actions (`.github/workflows/tests.yml`) runs four jobs: (1) `unit-tests` on Python 3.11 with Apache Airflow 2.9.2 (`constraints-3.11.txt`), (2) `postgres-integration-tests` against a real `postgres:15-alpine` service container (`test_integration_postgres.py`), (3) `live-api-integration-tests` (`test_integration_api.py`), and (4) `docker-compose-deployment` spinning up the complete Docker Compose stack (PostgreSQL + Airflow + Metabase), executing all pipeline DAGs, provisioning Metabase, and running `test_integration_deployment.py` across all 13 CSVs, 27 cards, and 4 dashboard filters. For genuine runtime evidence and screenshots from the live deployment, see [`docs/EXECUTION_REPORT.md`](docs/EXECUTION_REPORT.md) and [`docs/screenshots/`](docs/screenshots/).
+The master run ID used by the trigger and integration test must match exactly; use a unique value for each run.
+GitHub Actions (`.github/workflows/tests.yml`) runs five jobs: (1) `unit-tests` on Python 3.11 with Apache Airflow 2.9.2 (`constraints-3.11.txt`), (2) `backend-and-frontend-tests` running `backend/tests` and `npm ci && npm run build` in `frontend/`, (3) `postgres-integration-tests` against a real `postgres:15-alpine` service container (`test_integration_postgres.py`), (4) `live-api-integration-tests` (`test_integration_api.py`), and (5) `docker-compose-deployment` spinning up the complete 7-service Docker Compose stack (`postgres`, Airflow webserver/scheduler/init, `metabase`, `backend`, `frontend`), explicitly triggering `weather_master_pipeline_dag`, provisioning Metabase, running Playwright verification + uploading screenshots (`actions/upload-artifact@v4`), and running `test_integration_deployment.py` across all 13 CSVs, 27 Metabase cards, 4 filters, and FastAPI routes. The deployment job waits for Airflow's scheduler health, uses unique DAG run IDs, and enforces a configurable `MASTER_DAG_DEADLINE_MINUTES` deadline (default: 180 minutes). For genuine runtime evidence and screenshots from the live deployment, see [`docs/EXECUTION_REPORT.md`](docs/EXECUTION_REPORT.md) and [`docs/screenshots/`](docs/screenshots/).
 
 ## 19. Troubleshooting Guide
 - **Open-Meteo HTTP 429 / Transient Failure**: `fetch_open_meteo_with_metrics` retries 3 times with exponential backoff. Wait a few minutes before re-triggering if rate-limited.

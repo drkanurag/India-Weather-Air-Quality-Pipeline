@@ -12,6 +12,14 @@ import pandas as pd
 from psycopg2.extras import execute_values
 import requests
 from requests.adapters import HTTPAdapter
+try:
+    from sqlalchemy import text as _sa_text
+    from sqlalchemy.engine import Connection as _SaConnection
+    from sqlalchemy.engine import Engine as _SaEngine
+except ImportError:  # pragma: no cover - optional in bare unit test envs
+    _sa_text = None
+    _SaConnection = ()
+    _SaEngine = ()
 from urllib3.util.retry import Retry
 
 from file_store import save_file
@@ -593,6 +601,36 @@ def validate_csv_dataframe(dataframe, object_name):
     return {"rows": len(dataframe), "columns": len(dataframe.columns), "spec_matched": True, "table": spec["table"]}
 
 
+def read_sql_df(connectable, sql, params=None):
+    """Execute SQL using a SQLAlchemy Engine/Connection whenever available to avoid pandas DBAPI2 warnings."""
+    if hasattr(connectable, "get_sqlalchemy_engine") and _sa_text is not None:
+        engine = connectable.get_sqlalchemy_engine()
+        if isinstance(engine, _SaEngine):
+            with engine.connect() as conn:
+                if params is not None:
+                    res = conn.exec_driver_sql(sql, params)
+                    return pd.DataFrame(res.fetchall(), columns=list(res.keys()))
+                return pd.read_sql_query(_sa_text(sql), conn)
+    if hasattr(connectable, "get_pandas_df"):
+        return (
+            connectable.get_pandas_df(sql, parameters=params)
+            if params is not None
+            else connectable.get_pandas_df(sql)
+        )
+    if _sa_text is not None and isinstance(connectable, _SaEngine):
+        with connectable.connect() as conn:
+            if params is not None:
+                res = conn.exec_driver_sql(sql, params)
+                return pd.DataFrame(res.fetchall(), columns=list(res.keys()))
+            return pd.read_sql_query(_sa_text(sql), conn)
+    if _sa_text is not None and isinstance(connectable, _SaConnection):
+        if params is not None:
+            res = connectable.exec_driver_sql(sql, params)
+            return pd.DataFrame(res.fetchall(), columns=list(res.keys()))
+        return pd.read_sql_query(_sa_text(sql), connectable)
+    return pd.read_sql_query(sql, connectable, params=params)
+
+
 def verify_csv_file_against_postgres(csv_path, object_name, connection):
     """Validate an exported CSV on disk and verify row/key/value consistency against PostgreSQL."""
     df = pd.read_csv(csv_path)
@@ -606,7 +644,7 @@ def verify_csv_file_against_postgres(csv_path, object_name, connection):
     key_cols = list(spec["unique_keys"])
 
     if mode == "exact_count_and_keys":
-        db_df = pd.read_sql_query(f"SELECT {', '.join(key_cols)} FROM {table}", connection)
+        db_df = read_sql_df(connection, f"SELECT {', '.join(key_cols)} FROM {table}")
         if len(df) != len(db_df):
             raise ValueError(f"Row count mismatch for {object_name}: csv={len(df)} db={len(db_df)}")
         csv_keys = {tuple(str(v)[:10] if c in spec["date_cols"] else str(v) for c, v in zip(key_cols, row)) for row in df[key_cols].itertuples(index=False, name=None)}
@@ -615,14 +653,15 @@ def verify_csv_file_against_postgres(csv_path, object_name, connection):
             raise ValueError(f"Key set mismatch between CSV {object_name} and PostgreSQL table {table}")
     elif mode == "latest_date_eq":
         dcol = spec["db_date_col"]
-        db_df = pd.read_sql_query(
-            f"SELECT {', '.join(key_cols)} FROM {table} WHERE {dcol} = (SELECT MAX({dcol}) FROM {table})",
+        db_df = read_sql_df(
             connection,
+            f"SELECT {', '.join(key_cols)} FROM {table} WHERE {dcol} = (SELECT MAX({dcol}) FROM {table})",
         )
         if len(df) != len(db_df):
             raise ValueError(f"Latest-slice row count mismatch for {object_name}: csv={len(df)} db={len(db_df)}")
     elif mode == "live_latest_ist_day":
-        db_df = pd.read_sql_query(
+        db_df = read_sql_df(
+            connection,
             f"""
             SELECT observed_at, city
             FROM {table}
@@ -630,20 +669,19 @@ def verify_csv_file_against_postgres(csv_path, object_name, connection):
                 SELECT MAX((observed_at AT TIME ZONE 'Asia/Kolkata')::date) FROM {table}
             )
             """,
-            connection,
         )
         if len(df) != len(db_df):
             raise ValueError(f"Live IST-day row count mismatch for {object_name}: csv={len(df)} db={len(db_df)}")
     elif mode == "subset_key":
-        db_cnt = int(pd.read_sql_query(f"SELECT COUNT(*) AS n FROM {table}", connection)["n"].iloc[0])
+        db_cnt = int(read_sql_df(connection, f"SELECT COUNT(*) AS n FROM {table}")["n"].iloc[0])
         if len(df) > db_cnt:
             raise ValueError(f"Raw CSV {object_name} exceeds DB rows: csv={len(df)} db={db_cnt}")
         min_ts = pd.to_datetime(df["observed_at"], utc=True).min().isoformat()
         max_ts = pd.to_datetime(df["observed_at"], utc=True).max().isoformat()
         db_window_cnt = int(
-            pd.read_sql_query(
-                f"SELECT COUNT(*) AS n FROM {table} WHERE observed_at BETWEEN %s::timestamptz AND %s::timestamptz",
+            read_sql_df(
                 connection,
+                f"SELECT COUNT(*) AS n FROM {table} WHERE observed_at BETWEEN %s::timestamptz AND %s::timestamptz",
                 params=(min_ts, max_ts),
             )["n"].iloc[0]
         )
@@ -702,6 +740,7 @@ def _http_session():
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=("GET",),
         raise_on_status=False,
+        respect_retry_after_header=False,
     )
     adapter = HTTPAdapter(max_retries=retry)
     session = requests.Session()
@@ -713,7 +752,7 @@ def _http_session():
 def fetch_open_meteo_with_metrics(
     endpoint,
     params,
-    timeout=30,
+    timeout=(5, 25),
     dataset_name="weather",
     mode="hourly",
     dag_id="manual",

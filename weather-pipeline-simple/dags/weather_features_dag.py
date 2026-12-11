@@ -16,6 +16,7 @@ from pipeline_utils import (
     build_feature_create_sql,
     dataframe_records,
     ist_today,
+    read_sql_df,
     record_pipeline_execution_report,
     replace_table,
     run_sql_statements,
@@ -36,7 +37,8 @@ DEFAULT_ARGS = {
 def compute_daily_weather():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     select_cols = ", ".join(["observed_at", "city", *WEATHER_HOURLY_VARS])
-    hourly = postgres.get_pandas_df(
+    hourly = read_sql_df(
+        postgres,
         f"SELECT {select_cols} FROM weather_raw_hourly ORDER BY city, observed_at"
     )
     daily = aggregate_daily_weather(hourly)
@@ -73,7 +75,8 @@ def compute_daily_weather():
 def compute_daily_air_quality():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     select_cols = ", ".join(["observed_at", "city", *AIR_QUALITY_HOURLY_VARS])
-    hourly = postgres.get_pandas_df(
+    hourly = read_sql_df(
+        postgres,
         f"SELECT {select_cols} FROM air_quality_raw_hourly ORDER BY city, observed_at"
     )
     daily = aggregate_daily_air_quality(hourly)
@@ -108,7 +111,8 @@ def compute_daily_air_quality():
 
 def join_and_add_flags():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    merged = postgres.get_pandas_df(
+    merged = read_sql_df(
+        postgres,
         """
         SELECT COALESCE(w.date, a.date) AS date,
                COALESCE(w.city, a.city) AS city,
@@ -164,7 +168,8 @@ def load_and_export():
         ],
     )
 
-    features = postgres.get_pandas_df(
+    features = read_sql_df(
+        postgres,
         "SELECT * FROM weather_features_final ORDER BY city, date"
     )
     if features.empty:

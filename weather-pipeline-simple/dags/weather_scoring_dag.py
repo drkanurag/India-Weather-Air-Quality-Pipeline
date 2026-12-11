@@ -17,6 +17,7 @@ from pipeline_utils import (
     ensure_readonly_analytics_role,
     ist_now,
     ist_today,
+    read_sql_df,
     record_pipeline_execution_report,
     replace_table,
     run_sql_statements,
@@ -94,7 +95,8 @@ ALTER TABLE city_risk_scores ADD COLUMN IF NOT EXISTS run_date DATE;
 
 def score_latest_rows():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    latest = postgres.get_pandas_df(
+    latest = read_sql_df(
+        postgres,
         """
         SELECT DISTINCT ON (city) *
         FROM weather_features_final
@@ -177,7 +179,8 @@ def build_latest_snapshot():
         ],
     )
 
-    snapshot = postgres.get_pandas_df(
+    snapshot = read_sql_df(
+        postgres,
         "SELECT * FROM weather_dashboard_latest ORDER BY risk_score DESC NULLS LAST, city"
     )
     if snapshot.empty:
@@ -215,7 +218,8 @@ def append_score_history():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     ensure_city_score_history_schema(postgres)
 
-    features = postgres.get_pandas_df(
+    features = read_sql_df(
+        postgres,
         "SELECT * FROM weather_features_final ORDER BY city, date"
     )
     history_df = score_historical_cities(features)
@@ -270,7 +274,8 @@ def _count_direct_db_duplicates(postgres):
     total_dups = 0
     for table, key_cols in checks:
         try:
-            df = postgres.get_pandas_df(
+            df = read_sql_df(
+                postgres,
                 f"SELECT COALESCE(SUM(cnt - 1), 0) AS dups FROM (SELECT COUNT(*) AS cnt FROM {table} GROUP BY {key_cols} HAVING COUNT(*) > 1) AS sub"
             )
             if df.empty:
@@ -290,7 +295,7 @@ def compute_pipeline_kpis():
 
     def _safe_query(sql):
         try:
-            return postgres.get_pandas_df(sql)
+            return read_sql_df(postgres, sql)
         except Exception as exc:
             LOGGER.error("KPI query failed (%s): %s", sql[:60], exc)
             return None
@@ -384,19 +389,24 @@ def compute_pipeline_kpis():
 def load_and_export():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     today = ist_today()
-    scores = postgres.get_pandas_df(
+    scores = read_sql_df(
+        postgres,
         "SELECT * FROM city_risk_scores ORDER BY risk_score DESC NULLS LAST, city"
     )
-    latest = postgres.get_pandas_df(
+    latest = read_sql_df(
+        postgres,
         "SELECT * FROM weather_dashboard_latest ORDER BY risk_score DESC NULLS LAST, city"
     )
-    top_risk = postgres.get_pandas_df(
+    top_risk = read_sql_df(
+        postgres,
         "SELECT * FROM weather_dashboard_top_risk_cities ORDER BY risk_score DESC NULLS LAST, city"
     )
-    history = postgres.get_pandas_df(
+    history = read_sql_df(
+        postgres,
         "SELECT * FROM city_score_history ORDER BY observation_date DESC, city"
     )
-    kpis = postgres.get_pandas_df(
+    kpis = read_sql_df(
+        postgres,
         f"SELECT * FROM pipeline_kpi_metrics WHERE run_date = '{today.isoformat()}'::date ORDER BY kpi_name"
     )
     if scores.empty or latest.empty or history.empty or kpis.empty:

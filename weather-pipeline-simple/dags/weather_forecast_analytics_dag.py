@@ -18,6 +18,7 @@ from pipeline_utils import (
     fetch_open_meteo_with_metrics,
     finalize_api_metric,
     ist_today,
+    read_sql_df,
     record_api_metrics,
     record_pipeline_execution_report,
     replace_table,
@@ -108,7 +109,7 @@ def fetch_7d_weather_forecast():
 
 def run_pm25_forecast_and_anomalies():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
-    features = postgres.get_pandas_df("SELECT * FROM weather_features_final ORDER BY city, date")
+    features = read_sql_df(postgres, "SELECT * FROM weather_features_final ORDER BY city, date")
     if features.empty:
         LOGGER.warning("weather_features_final is empty; skipping ML forecast & anomaly detection")
         return
@@ -204,7 +205,8 @@ def export_analytics_csv():
     postgres = PostgresHook(postgres_conn_id="weather_pipeline_postgres")
     ensure_readonly_analytics_role(postgres)
     today = ist_today()
-    forecast_df = postgres.get_pandas_df(
+    forecast_df = read_sql_df(
+        postgres,
         "SELECT * FROM weather_7d_forecast ORDER BY city, forecast_date"
     )
     if not forecast_df.empty:
@@ -212,7 +214,8 @@ def export_analytics_csv():
 
     pm25_count = 0
     try:
-        pm25_df = postgres.get_pandas_df(
+        pm25_df = read_sql_df(
+            postgres,
             "SELECT * FROM city_pm25_forecasts ORDER BY forecast_date DESC, city"
         )
         if not pm25_df.empty:
@@ -223,7 +226,8 @@ def export_analytics_csv():
 
     anom_count = 0
     try:
-        anom_df = postgres.get_pandas_df(
+        anom_df = read_sql_df(
+            postgres,
             "SELECT * FROM city_environmental_anomalies ORDER BY date DESC, city, metric_name"
         )
         if not anom_df.empty:

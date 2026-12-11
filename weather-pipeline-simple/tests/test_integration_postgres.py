@@ -7,6 +7,7 @@ import unittest
 
 import pandas as pd
 import psycopg2
+from sqlalchemy import create_engine
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 DAGS_DIR = PROJECT_DIR / "dags"
@@ -24,6 +25,7 @@ from pipeline_utils import (  # noqa: E402
     ensure_readonly_analytics_role,
     finalize_api_metric,
     ist_now,
+    read_sql_df,
     record_api_metrics,
     record_pipeline_execution_report,
     run_sql_statements,
@@ -32,20 +34,21 @@ from pipeline_utils import (  # noqa: E402
 
 
 class DirectPostgresHook:
-    """Minimal PostgresHook-compatible wrapper backed by psycopg2 for CI/integration testing."""
+    """Minimal PostgresHook-compatible wrapper backed by SQLAlchemy + psycopg2 for CI testing."""
 
     def __init__(self, dsn):
         self.dsn = dsn
+        sa_dsn = dsn.replace("postgresql://", "postgresql+psycopg2://", 1) if dsn.startswith("postgresql://") else dsn
+        self.engine = create_engine(sa_dsn)
+
+    def get_sqlalchemy_engine(self):
+        return self.engine
 
     def get_conn(self):
         return psycopg2.connect(self.dsn)
 
     def get_pandas_df(self, sql, parameters=None):
-        conn = self.get_conn()
-        try:
-            return pd.read_sql_query(sql, conn, params=parameters)
-        finally:
-            conn.close()
+        return read_sql_df(self, sql, params=parameters)
 
 
 @unittest.skipUnless(
